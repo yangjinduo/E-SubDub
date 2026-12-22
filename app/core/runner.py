@@ -1001,6 +1001,8 @@ class PipelineRunner(QThread):
                 segments=[seg for _i, seg in todo],
                 ref_map={"indices": [i for i, _seg in todo]},
                 regen_hook=_regen_one,
+                source_lang=LANG_NAMES.get(cfg.source_lang_code, cfg.source_lang_code),
+                target_lang=LANG_NAMES.get(cfg.target_lang_code, cfg.target_lang_code),
             ))
             # 重生成已在对话框内即时完成；确认后清除待复核标记并保存
             for _i, seg in todo:

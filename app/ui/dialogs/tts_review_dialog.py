@@ -6,20 +6,33 @@
 生成中的句子显示"生成中…"、其余排队句显示"等待重生成"，完成后可
 再次试听或重生成）；伸缩比异常（needs_review）的句子数值以红色粗体
 标出。原文/译文列自动换行、行高随内容自适应；底部提供连续试听
-（从当前句一路播放到最后一句）。Segment 采用鸭子类型，与
+（从当前句一路播放到最后一句）。译文列右侧提供每行多步撤销；右侧
+“在线大模型优化提示词”面板可复制当前译文 JSON 交在线大模型优化后
+粘贴回填（可选自动重新生成改动句）。Segment 采用鸭子类型，与
 app.core.segment.Segment 完全兼容。
 """
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 from collections import deque
 
-from PySide6.QtCore import QEvent, QRect, Qt, Signal, QTimer
+from PySide6.QtCore import (
+    QEvent,
+    QItemSelection,
+    QItemSelectionModel,
+    QRect,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import QColor, QFontMetrics, QTextOption
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
+    QCheckBox,
     QDialog,
     QHBoxLayout,
     QHeaderView,
@@ -28,14 +41,17 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSlider,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from app.core.ai_prompt import extract_json_value, match_ai_items
 from app.core.i18n import tr
 from app.ui.style import table_qss, tokens
+from app.ui.widgets.ai_prompt_panel import AiPromptPanel
 from app.ui.widgets.audio_player import AudioPlayerBar
 
 # 行高自适应：最小行高与原文/译文换行内容上下的留白
@@ -89,13 +105,34 @@ class TtsReviewDialog(QDialog):
     _regen_progress = Signal(int, float)       # 句子生成进度（行号, 0~1）
     _regen_queue_done = Signal()                # 队列排空（或被取消）
 
-    def __init__(self, segments: list, parent=None, regen_hook=None) -> None:
+    def __init__(
+        self,
+        segments: list,
+        parent=None,
+        regen_hook=None,
+        media_name: str = "",
+        source_lang: str = "",
+        target_lang: str = "",
+    ) -> None:
         super().__init__(parent)
         self._segments = segments  # 全部配音句子列表，就地修改译文
         self._regen_hook = regen_hook  # 即时重生成回调：行号 → 伸缩比
+        self._media_name = media_name or ""
+        self._source_lang = source_lang or ""
+        self._target_lang = target_lang or ""
         self._listen_buttons: list[QPushButton] = []
         self._regen_buttons: list[QPushButton] = []
         self._editors: list[QPlainTextEdit] = []
+        # 每行撤销历史（方案 A：按修改历史逐步回退）：
+        # _undo_history[row] 存放该行被覆盖前的译文；手动编辑按“一次编辑
+        # 动作”入栈，应用大模型结果按一次入栈。
+        self._undo_buttons: list[QPushButton] = []
+        self._undo_history: list[list[str]] = [[] for _ in segments]
+        self._committed_text: list[str] = [
+            str(getattr(seg, "target_text", "") or "") for seg in segments
+        ]
+        self._pending_baseline: list[str | None] = [None for _ in segments]
+        self._suspend_history = False
         self._continuous_playing = False  # 连续试听进行中
         self._continuous_index = -1  # 连续试听当前播放行
 
@@ -114,19 +151,33 @@ class TtsReviewDialog(QDialog):
         self._regen_queue_done.connect(self._on_regen_queue_done)
 
         self.setWindowTitle(tr("tts_review.title"))
-        self.resize(1020, 660)
+        # 右侧新增优化面板：默认尺寸兼顾常见 1366×768 屏幕（含标题栏）
+        self.resize(1360, 720)
+        self.setMinimumSize(1140, 620)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 16)
         layout.setSpacing(12)
 
+        # 主内容区：左侧表格/试听/统计按钮，右侧在线大模型优化面板；
+        # 底部取消/确认按钮行保持整行在分割器下方。
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setHandleWidth(10)
+        splitter.setChildrenCollapsible(False)
+
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(12)
+
         # 顶部：标题
         title = QLabel(tr("tts_review.heading"))
         title.setObjectName("sectionTitle")
-        layout.addWidget(title)
+        left_layout.addWidget(title)
 
-        # 主表格
-        self._table = QTableWidget(len(self._segments), 8, self)
+        # 主表格：译文列右侧新增“撤销”列（0 序号 / 1 时间 / 2 说话人 /
+        # 3 原文 / 4 译文 / 5 撤销 / 6 伸缩比 / 7 试听 / 8 重新生成）
+        self._table = QTableWidget(len(self._segments), 9, self)
         self._table.setHorizontalHeaderLabels(
             [
                 tr("tts_review.column_index"),
@@ -134,6 +185,7 @@ class TtsReviewDialog(QDialog):
                 tr("tts_review.column_speaker"),
                 tr("tts_review.column_source"),
                 tr("tts_review.column_target"),
+                tr("common.undo"),
                 tr("tts_review.column_ratio"),
                 tr("tts_review.column_listen"),
                 tr("tts_review.column_regen"),
@@ -149,9 +201,12 @@ class TtsReviewDialog(QDialog):
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        for col, width in ((0, 46), (1, 130), (2, 70), (5, 70), (6, 70), (7, 110)):
+        for col, width in (
+            (0, 46), (1, 130), (2, 70), (5, 72),
+            (6, 70), (7, 70), (8, 110),
+        ):
             self._table.setColumnWidth(col, width)
-        layout.addWidget(self._table, stretch=1)
+        left_layout.addWidget(self._table, stretch=1)
 
         # 列宽变化（拖拽或窗口缩放）后重算各行的换行行高；拖拽过程中
         # sectionResized 触发频繁，用单发定时器合并
@@ -164,7 +219,7 @@ class TtsReviewDialog(QDialog):
         # 底部试听条
         self._player = AudioPlayerBar(self)
         self._player.finished.connect(self._on_player_finished)
-        layout.addWidget(self._player)
+        left_layout.addWidget(self._player)
 
         # 连续试听行：与上方试听条同款布局（试听按钮 + 进度滑块 + 计数标签）
         continuous_row = QHBoxLayout()
@@ -187,7 +242,7 @@ class TtsReviewDialog(QDialog):
         continuous_row.addWidget(self._continuous_button)
         continuous_row.addWidget(self._continuous_slider, stretch=1)
         continuous_row.addWidget(self._continuous_count_label)
-        layout.addLayout(continuous_row)
+        left_layout.addLayout(continuous_row)
 
         # 统计与重生成操作行（位于取消/确认上一行，左对齐）
         action_row = QHBoxLayout()
@@ -203,9 +258,27 @@ class TtsReviewDialog(QDialog):
         self._regen_selected_button.clicked.connect(self._on_select_selected)
         action_row.addWidget(self._regen_selected_button)
         action_row.addStretch(1)
-        layout.addLayout(action_row)
+        left_layout.addLayout(action_row)
 
-        # 按钮行
+        splitter.addWidget(left)
+
+        # 右侧：在线大模型优化提示词面板
+        self._ai_panel = AiPromptPanel(
+            intro_text=self._default_intro(),
+            prompt_text=tr("ai_panel.prompt_default"),
+        )
+        self._ai_panel.copy_requested.connect(self._on_ai_copy)
+        self._ai_panel.apply_requested.connect(self._on_ai_apply)
+        self._auto_regen = QCheckBox(tr("tts_review.ai_auto_regen"))
+        self._auto_regen.setChecked(True)
+        self._ai_panel.add_option(self._auto_regen)
+        splitter.addWidget(self._ai_panel)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 0)
+        splitter.setSizes([960, 360])
+        layout.addWidget(splitter, stretch=1)
+
+        # 按钮行（取消/确认按钮与行为保持原样，整行位于分割器下方）
         button_row = QHBoxLayout()
         button_row.addStretch(1)
         self._cancel_button = QPushButton(tr("common.cancel"))
@@ -253,12 +326,14 @@ class TtsReviewDialog(QDialog):
         super().reject()
 
     def eventFilter(self, obj, event) -> bool:
-        """译文编辑框：拦截回车键，保持单句译文单行（不插入换行）。"""
+        """译文编辑框：拦截回车键保持单行；失焦时提交一次手动编辑历史。"""
         if (
             event.type() == QEvent.Type.KeyPress
             and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
         ):
             return True
+        if event.type() == QEvent.Type.FocusOut and obj in self._editors:
+            self._commit_pending_edit(self._editors.index(obj))
         return super().eventFilter(obj, event)
 
     # -------------------------------------------------------------- 内部构建
@@ -297,7 +372,18 @@ class TtsReviewDialog(QDialog):
             self._editors.append(edit)
             self._table.setCellWidget(row, 4, edit_holder)
 
-            self._table.setItem(row, 5, _ratio_item(seg))
+            # 撤销按钮：始终显示；未修改时禁用，手动/大模型改过后启用
+            undo_button = QPushButton(tr("common.undo"))
+            undo_button.setObjectName("undoButton")
+            undo_button.setToolTip(tr("common.undo_tooltip"))
+            undo_button.setEnabled(False)
+            undo_button.clicked.connect(
+                lambda _=False, r=row: self._on_undo_clicked(r)
+            )
+            self._undo_buttons.append(undo_button)
+            self._table.setCellWidget(row, 5, undo_button)
+
+            self._table.setItem(row, 6, _ratio_item(seg))
 
             # 试听按钮：tts_audio_path 为空或文件不存在时禁用。
             # 点击时按行号实时读取当前路径——重生成后文件名随译文
@@ -314,7 +400,7 @@ class TtsReviewDialog(QDialog):
             listen_layout = QHBoxLayout(listen_holder)
             listen_layout.setContentsMargins(6, 2, 6, 2)
             listen_layout.addWidget(listen_button)
-            self._table.setCellWidget(row, 6, listen_holder)
+            self._table.setCellWidget(row, 7, listen_holder)
 
             # 重新生成按钮：点击后即时排队重生成（生成期间显示状态）
             regen_button = QPushButton(tr("tts_review.regenerate_this"))
@@ -323,7 +409,7 @@ class TtsReviewDialog(QDialog):
                 lambda _=False, r=row: self._on_regen_clicked(r)
             )
             self._regen_buttons.append(regen_button)
-            self._table.setCellWidget(row, 7, regen_button)
+            self._table.setCellWidget(row, 8, regen_button)
 
     def _refresh_stats(self) -> None:
         """刷新底部统计标签（总数 / 异常数 / 待重生成数）。"""
@@ -337,10 +423,185 @@ class TtsReviewDialog(QDialog):
     # -------------------------------------------------------------- 内部槽
 
     def _on_target_changed(self, row: int) -> None:
-        """译文编辑：即时回写 Segment，并按换行行数刷新行高。"""
+        """译文编辑：即时回写 Segment，刷新行高与撤销状态。"""
         edit = self._editors[row]
         self._segments[row].target_text = edit.toPlainText()
+        if not self._suspend_history and self._pending_baseline[row] is None:
+            # 一次手动编辑动作：记住本次编辑开始前的已提交译文
+            self._pending_baseline[row] = self._committed_text[row]
         self._update_row_height(row)
+        self._refresh_undo_button(row)
+
+    # -------------------------------------------------------------- 撤销历史
+
+    def _default_intro(self) -> str:
+        return tr(
+            "ai_panel.intro_default",
+            media=self._media_name or tr("ai_panel.unknown_media"),
+            source=self._source_lang or "—",
+            target=self._target_lang or "—",
+        )
+
+    def _refresh_undo_button(self, row: int) -> None:
+        if not (0 <= row < len(self._undo_buttons)):
+            return
+        pending = self._pending_baseline[row]
+        dirty = pending is not None and pending != self._editors[row].toPlainText()
+        busy = row in self._regen_states
+        self._undo_buttons[row].setEnabled(
+            not busy and (bool(self._undo_history[row]) or dirty)
+        )
+
+    def _commit_pending_edit(self, row: int) -> None:
+        """把该行正在进行的编辑动作提交为一步撤销历史。"""
+        if not (0 <= row < len(self._pending_baseline)):
+            return
+        baseline = self._pending_baseline[row]
+        if baseline is None:
+            return
+        self._pending_baseline[row] = None
+        current = self._editors[row].toPlainText()
+        if current != baseline:
+            self._undo_history[row].append(baseline)
+        self._committed_text[row] = current
+        self._refresh_undo_button(row)
+
+    def _commit_all_pending(self) -> None:
+        for row in range(len(self._pending_baseline)):
+            self._commit_pending_edit(row)
+
+    def _set_target_text(self, row: int, text: str) -> None:
+        """程序化写入译文（撤销/应用大模型结果），不产生新的编辑历史。"""
+        edit = self._editors[row]
+        if edit.toPlainText() != text:
+            self._suspend_history = True
+            try:
+                edit.setPlainText(text)
+            finally:
+                self._suspend_history = False
+        self._committed_text[row] = text
+        self._refresh_undo_button(row)
+
+    def _on_undo_clicked(self, row: int) -> None:
+        """撤销该行上一步修改：恢复修改前译文。
+
+        08 中若“自动重新生成”勾选，则同时把该句重新入队，保证配音与恢复
+        后的译文一致；未勾选只恢复译文。
+        """
+        self._commit_pending_edit(row)
+        history = self._undo_history[row]
+        if not history:
+            self._refresh_undo_button(row)
+            return
+        self._set_target_text(row, history.pop())
+        self._refresh_undo_button(row)
+        if self._auto_regen.isChecked() and row not in self._regen_states:
+            self._enqueue_regen([row])
+
+    # -------------------------------------------------------------- 在线大模型优化
+
+    def _export_items(self) -> list[dict]:
+        """导出当前表格的翻译 JSON（本对话框只含待配音句子）。"""
+        items = []
+        for row, seg in enumerate(self._segments):
+            items.append({
+                "id": row + 1,
+                "spk": str(getattr(seg, "spk", "")),
+                "start": round(float(seg.start), 3),
+                "end": round(float(seg.end), 3),
+                "text": str(getattr(seg, "text", "") or ""),
+                "target_text": str(seg.target_text or ""),
+            })
+        return items
+
+    def _on_ai_copy(self) -> None:
+        items = self._export_items()
+        if not items:
+            self._ai_panel.set_status(tr("ai_panel.nothing_to_copy"), error=True)
+            return
+        payload = json.dumps(items, ensure_ascii=False, indent=2)
+        parts = [
+            self._ai_panel.intro_text().strip(),
+            self._ai_panel.prompt_text().strip(),
+            f"```json\n{payload}\n```",
+        ]
+        QApplication.clipboard().setText(
+            "\n\n".join(part for part in parts if part)
+        )
+        self._ai_panel.set_status(tr("ai_panel.copied"))
+
+    def _on_ai_apply(self) -> None:
+        if self._regen_active:
+            self._ai_panel.set_status(tr("ai_panel.regen_busy"), error=True)
+            return
+        raw = self._ai_panel.paste_text().strip()
+        if not raw:
+            self._ai_panel.set_status(tr("ai_panel.empty"), error=True)
+            return
+        try:
+            data = extract_json_value(raw)
+        except ValueError as exc:
+            self._ai_panel.set_status(
+                tr("ai_panel.invalid", error=str(exc)), error=True
+            )
+            return
+
+        rows = [
+            {
+                "row": row,
+                "id": row + 1,
+                "start": float(seg.start),
+                "end": float(seg.end),
+                "target_text": str(seg.target_text or ""),
+            }
+            for row, seg in enumerate(self._segments)
+        ]
+        matches = match_ai_items(data, rows)
+        if not matches:
+            self._ai_panel.set_status(tr("ai_panel.no_match"), error=True)
+            return
+
+        self._commit_all_pending()
+        changed: list[int] = []
+        for row, new_text in matches:
+            old_text = self._editors[row].toPlainText()
+            if new_text == old_text:
+                continue
+            self._undo_history[row].append(old_text)
+            self._set_target_text(row, new_text)
+            changed.append(row)
+
+        self._select_rows(changed)
+        if changed:
+            self._ai_panel.set_status(
+                tr("ai_panel.applied", matched=len(matches), changed=len(changed))
+            )
+        else:
+            self._ai_panel.set_status(
+                tr("ai_panel.no_changes", matched=len(matches))
+            )
+        if changed and self._auto_regen.isChecked():
+            self._enqueue_regen(changed)
+
+    def _select_rows(self, rows: list[int]) -> None:
+        """选中所有有变化的行（应用后用户能直接看到哪些被改了）。"""
+        if not rows:
+            return
+        selection_model = self._table.selectionModel()
+        if selection_model is None:
+            return
+        selection_model.clearSelection()
+        selection = QItemSelection()
+        model = self._table.model()
+        last_col = self._table.columnCount() - 1
+        for row in rows:
+            selection.select(model.index(row, 0), model.index(row, last_col))
+        selection_model.select(
+            selection,
+            QItemSelectionModel.SelectionFlag.Select
+            | QItemSelectionModel.SelectionFlag.Rows,
+        )
+        self._table.scrollTo(model.index(rows[0], 0))
 
     def _on_regen_clicked(self, row: int) -> None:
         """单句"重新生成此句"：排队后保持当前选中行与焦点不变。
@@ -489,7 +750,9 @@ class TtsReviewDialog(QDialog):
             self._regen_states[r] = "waiting"
             self._regen_buttons[r].setText(tr("tts_review.regen_waiting"))
             self._regen_buttons[r].setEnabled(False)
+            self._refresh_undo_button(r)
         self._ok_button.setEnabled(False)  # 生成期间不能进入下一步
+        self._ai_panel.set_apply_enabled(False)  # 生成期间不能改译文
         self._refresh_stats()
         if start:
             self._regen_thread.start()
@@ -527,6 +790,7 @@ class TtsReviewDialog(QDialog):
         self._player.release()
         self._regen_states[row] = "running"
         self._regen_buttons[row].setText(tr("tts_review.regen_running"))
+        self._refresh_undo_button(row)
         self._refresh_stats()
 
     def _on_regen_progress(self, row: int, frac: float) -> None:
@@ -543,7 +807,7 @@ class TtsReviewDialog(QDialog):
         self._regen_buttons[row].setEnabled(True)
         seg = self._segments[row]
         if not error:
-            self._table.setItem(row, 5, _ratio_item(seg))
+            self._table.setItem(row, 6, _ratio_item(seg))
             path = str(getattr(seg, "tts_audio_path", "") or "")
             self._listen_buttons[row].setEnabled(
                 bool(path) and os.path.isfile(path)
@@ -553,6 +817,7 @@ class TtsReviewDialog(QDialog):
                 self, tr("tts_review.regen_failed_title"),
                 tr("tts_review.regen_failed", index=row + 1, error=error),
             )
+        self._refresh_undo_button(row)
         self._refresh_stats()
 
     def _on_regen_queue_done(self) -> None:
@@ -571,6 +836,9 @@ class TtsReviewDialog(QDialog):
         for button in self._regen_buttons:
             button.setText(tr("tts_review.regenerate_this"))
             button.setEnabled(True)
+        for row in range(len(self._undo_buttons)):
+            self._refresh_undo_button(row)
+        self._ai_panel.set_apply_enabled(True)
         self._ok_button.setEnabled(True)
         self._cancel_button.setEnabled(True)
         self._refresh_stats()

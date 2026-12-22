@@ -45,6 +45,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "common.confirm": "确认",
         "common.settings": "设置",
         "common.delete": "删除",
+        "common.undo": "撤销修改",
+        "common.undo_tooltip": "恢复该句修改前的译文（不会取消翻译）",
         "common.download": "开始下载",
         "common.model_homepage": "模型主页",
         "common.log_hint": "详细日志：{path}",
@@ -357,6 +359,48 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "tts_review.regen_failed_title": "重生成失败",
         "tts_review.regen_failed": "第 {index} 句重生成失败：{error}",
         "tts_review.regen_unavailable": "TTS 引擎不可用，无法重生成",
+        "tts_review.ai_auto_regen": "应用后自动重新生成译文有变化的句子",
+        # ---- 在线大模型优化提示词面板 ----
+        "ai_panel.title": "在线大模型优化提示词",
+        "ai_panel.intro_label": "音视频介绍",
+        "ai_panel.prompt_label": "提示词",
+        "ai_panel.copy": "复制信息及翻译文件",
+        "ai_panel.copied": "已复制到剪贴板",
+        "ai_panel.paste_label": "粘贴大模型返回内容",
+        "ai_panel.paste_placeholder": "粘贴完整回复（含修改说明和 JSON），或只粘贴 JSON",
+        "ai_panel.apply": "应用并刷新",
+        "ai_panel.empty": "请先粘贴大模型返回的内容",
+        "ai_panel.invalid": "未找到有效的 JSON 数组：{error}",
+        "ai_panel.no_match": "没有可应用的句子，请检查 JSON 中的 id、start、end",
+        "ai_panel.no_changes": "已匹配 {matched} 句，译文没有变化",
+        "ai_panel.applied": "已应用 {matched} 句，其中 {changed} 句有变化",
+        "ai_panel.nothing_to_copy": "当前没有可复制的句子",
+        "ai_panel.regen_busy": "正在重新生成配音，完成后才能应用",
+        "ai_panel.unknown_media": "未命名音视频",
+        "ai_panel.intro_default": (
+            "音视频：{media}\n"
+            "语言：{source} → {target}\n"
+            "（可在此补充剧情、人物、语气、术语等要求）"
+        ),
+        "ai_panel.prompt_default": (
+            "以下是上述音视频的逐句翻译对照（JSON 数组）。请在不改变原意、不增删句子的前提下，"
+            "优化每句的 target_text，使其更适合口语配音和字幕：表达自然、简洁，符合人物语气，"
+            "并尽量贴合该句的时长。\n\n"
+            "要求：\n"
+            "1. 只修改 target_text，保持 id、spk、start、end、text 不变（id 是表格序号，可能不连续）；\n"
+            "2. 不要增删条目，输出必须包含全部条目；\n"
+            "3. target_text 保持单行，不要包含换行符；\n"
+            "4. target_text 为空的行请补全；\n"
+            "5. 先列出有修改的句子及修改原因，再输出完整 JSON。\n\n"
+            "回复格式：\n\n"
+            "一、修改说明\n"
+            "逐条列出有修改的句子（没有修改则写“无需修改”）：\n"
+            "- 序号 {id}：原译文「...」→ 新译文「...」\n"
+            "  修改原因：...\n\n"
+            "二、完整 JSON\n"
+            "输出包含全部条目的 JSON 数组（不要只输出修改项），放在 ```json 代码块中，"
+            "确保可以直接复制使用。"
+        ),
         # ---- 说话人音色管理对话框 ----
         "voice.title": "管理说话人音色",
         "voice.heading": "说话人音色管理",
@@ -638,6 +682,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "common.confirm": "OK",
         "common.settings": "Settings",
         "common.delete": "Delete",
+        "common.undo": "Undo edit",
+        "common.undo_tooltip": "Restore this line's previous translation (does not cancel translation)",
         "common.download": "Download",
         "common.model_homepage": "Model homepage",
         "common.log_hint": "Detailed log: {path}",
@@ -963,6 +1009,50 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "tts_review.regen_failed_title": "Regeneration failed",
         "tts_review.regen_failed": "Segment {index} failed to regenerate: {error}",
         "tts_review.regen_unavailable": "TTS engine unavailable; cannot regenerate",
+        "tts_review.ai_auto_regen": "Auto-regenerate changed lines after applying",
+        # ---- Online LLM prompt panel ----
+        "ai_panel.title": "Online LLM prompt optimization",
+        "ai_panel.intro_label": "Media introduction",
+        "ai_panel.prompt_label": "Prompt",
+        "ai_panel.copy": "Copy info and translation file",
+        "ai_panel.copied": "Copied to clipboard",
+        "ai_panel.paste_label": "Paste the LLM response",
+        "ai_panel.paste_placeholder": "Paste the full response (change notes + JSON), or just the JSON",
+        "ai_panel.apply": "Apply and refresh",
+        "ai_panel.empty": "Paste the LLM response first",
+        "ai_panel.invalid": "No valid JSON array found: {error}",
+        "ai_panel.no_match": "No applicable lines; check id, start, and end in the JSON",
+        "ai_panel.no_changes": "Matched {matched} line(s); no translation changes",
+        "ai_panel.applied": "Applied {matched} line(s), {changed} changed",
+        "ai_panel.nothing_to_copy": "There are no lines to copy",
+        "ai_panel.regen_busy": "Regenerating audio; apply is disabled until it finishes",
+        "ai_panel.unknown_media": "Untitled media",
+        "ai_panel.intro_default": (
+            "Media: {media}\n"
+            "Languages: {source} → {target}\n"
+            "(Add plot, tone, terminology, etc. here)"
+        ),
+        "ai_panel.prompt_default": (
+            "Below is the line-by-line translation of the media above (JSON array). "
+            "Without changing the meaning or adding/removing lines, optimize each target_text "
+            "for spoken dubbing and subtitles: natural, concise, in the speaker's tone, and "
+            "fitting the line's duration.\n\n"
+            "Requirements:\n"
+            "1. Only modify target_text; keep id, spk, start, end, and text unchanged "
+            "(id is the table row number and may be non-contiguous).\n"
+            "2. Do not add or remove items; the output must contain every item.\n"
+            "3. Keep target_text on a single line; do not include line breaks.\n"
+            "4. Fill in any empty target_text.\n"
+            "5. First list the changed lines and the reason, then output the complete JSON.\n\n"
+            "Reply format:\n\n"
+            "1. Change notes\n"
+            "List only the changed lines (or say 'No changes needed'):\n"
+            "- ID {id}: old '...' → new '...'\n"
+            "  Reason: ...\n\n"
+            "2. Complete JSON\n"
+            "Output the complete JSON array (not just the changed items) in a ```json code block, "
+            "ready to copy."
+        ),
         # ---- Speaker voice management dialog ----
         "voice.title": "Manage speaker voices",
         "voice.heading": "Speaker voice management",

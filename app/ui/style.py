@@ -63,6 +63,11 @@ _THEME_TOKENS: dict[str, dict[str, str]] = {
         "primary_hover_bg": "#1D4ED8",
         "primary_pressed_bg": "#1E40AF",
         "on_accent": "#FFFFFF",
+        # ---- 在线大模型面板操作按钮（紫色，区别于确认蓝 / 继续绿） ----
+        "ai_action_bg": "#7C3AED",
+        "ai_action_hover_bg": "#6D28D9",
+        "ai_action_pressed_bg": "#5B21B6",
+        "ai_action_text": "#FFFFFF",
         # ---- 危险操作按钮（描红） ----
         "danger_btn_border": "#FCA5A5",
         "danger_btn_text": "#DC2626",
@@ -204,6 +209,11 @@ _THEME_TOKENS: dict[str, dict[str, str]] = {
         "primary_hover_bg": "#3B82F6",
         "primary_pressed_bg": "#1D4ED8",
         "on_accent": "#FFFFFF",
+        # ---- 在线大模型面板操作按钮（紫色，区别于确认蓝 / 继续绿） ----
+        "ai_action_bg": "#7C3AED",
+        "ai_action_hover_bg": "#8B5CF6",
+        "ai_action_pressed_bg": "#6D28D9",
+        "ai_action_text": "#FFFFFF",
         # ---- 危险操作按钮（描红） ----
         "danger_btn_border": "#B91C1C",
         "danger_btn_text": "#F87171",
@@ -407,6 +417,29 @@ QPushButton#continueButton:hover {
     border-color: ${continue_hover_border};
 }
 QPushButton#continueButton:disabled {
+    background: ${btn_disabled_bg};
+    border-color: ${btn_disabled_border};
+    color: ${btn_disabled_text};
+}
+
+/* 在线大模型面板操作按钮（复制 / 应用，同款紫色，区别于确认蓝与继续绿） */
+QPushButton#aiActionButton {
+    background: ${ai_action_bg};
+    border: 1px solid ${ai_action_bg};
+    color: ${ai_action_text};
+    padding: 8px 18px;
+    font-size: 13px;
+    font-weight: 600;
+}
+QPushButton#aiActionButton:hover {
+    background: ${ai_action_hover_bg};
+    border-color: ${ai_action_hover_bg};
+}
+QPushButton#aiActionButton:pressed {
+    background: ${ai_action_pressed_bg};
+    border-color: ${ai_action_pressed_bg};
+}
+QPushButton#aiActionButton:disabled {
     background: ${btn_disabled_bg};
     border-color: ${btn_disabled_border};
     color: ${btn_disabled_text};
@@ -828,6 +861,37 @@ QPlainTextEdit#logBox {
     font-family: "Consolas", "Microsoft YaHei UI", monospace;
     font-size: 12px;
     color: ${log_text};
+}
+
+/* ------------------------------ 在线大模型优化面板 ------------------------------ */
+QPlainTextEdit#aiIntro, QPlainTextEdit#aiPrompt, QPlainTextEdit#aiPaste {
+    background: ${input_bg};
+    border: 1px solid ${input_border};
+    border-radius: 8px;
+    padding: 6px 8px;
+    color: ${text};
+    font-size: 12px;
+}
+QPlainTextEdit#aiIntro:focus, QPlainTextEdit#aiPrompt:focus, QPlainTextEdit#aiPaste:focus {
+    border-color: ${input_focus_border};
+}
+QPlainTextEdit#aiPaste {
+    font-family: "Consolas", "Microsoft YaHei UI", monospace;
+}
+/* 与左侧表格表头保持一致：13px / 600 / header_text */
+QLabel#aiFieldLabel {
+    color: ${header_text};
+    font-size: 13px;
+    font-weight: 600;
+}
+QLabel#aiStatus {
+    color: ${viewer_path};
+    font-size: 12px;
+}
+QPushButton#undoButton {
+    padding: 3px 6px;
+    font-size: 12px;
+    border-radius: 6px;
 }
 
 /* ------------------------------ 滚动条 ------------------------------ */

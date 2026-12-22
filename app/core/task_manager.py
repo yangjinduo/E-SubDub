@@ -576,12 +576,14 @@ class TaskManager(QObject):
             return
 
         parent = self.window_for(item.id) or self.parent()
+        # 右侧在线大模型优化面板的介绍默认填入音视频文件名
+        media_name = Path(str(getattr(item.config, "media_path", "") or "")).name
         if payload.kind == "asr":
             dialog: QDialog = AsrReviewDialog(payload.segments, payload.audio_wav, parent=parent)
         elif payload.kind == "translation":
             dialog = TranslationReviewDialog(
                 payload.segments, payload.source_lang, payload.target_lang,
-                payload.audio_wav, parent=parent,
+                payload.audio_wav, parent=parent, media_name=media_name,
             )
         elif payload.kind == "voice":
             dialog = VoiceManageDialog(
@@ -592,6 +594,9 @@ class TaskManager(QObject):
             # regen_hook：对话框内即时重生成回调（runner 线程阻塞等待，engine 空闲可安全调用）
             dialog = TtsReviewDialog(
                 payload.segments, parent=parent, regen_hook=payload.regen_hook,
+                media_name=media_name,
+                source_lang=payload.source_lang,
+                target_lang=payload.target_lang,
             )
         elif payload.kind == "tts_voice":
             # 文本转语音复核：rows 的 file 为工作夹相对路径，传目录解析；
