@@ -534,24 +534,44 @@ class PipelineRunner(QThread):
             #    复核阶段结束后统一释放）
             tts_ctx: dict = {}
             self._stage_begin(STAGE_TTS)
+            reuse_tts = False
             if self._ws.is_done(STAGE_TTS):
                 segments = self._ws.load_segments(self._ws.tts_json)
-                self._skip_stage(STAGE_TTS)
-            else:
+                if self._segments_audio_complete(segments):
+                    reuse_tts = True
+                    self._skip_stage(STAGE_TTS)
+                else:
+                    # 07 产物引用的配音文件缺失（如旧版本复核重生成后旧文件
+                    # 被清理/误删）：TTS 及下游全部失效重跑，句级缓存会复用
+                    # 仍存在的句子，只补合成缺失句
+                    self._ws.reset_stages([
+                        STAGE_TTS, STAGE_TTS_REVIEW, STAGE_MIX, STAGE_MUX,
+                    ])
+            if not reuse_tts:
+                # TTS 重新生成：基于旧配音的复核产物与下游混音/封装全部作废
+                self._discard_stale_tts_review()
                 tts_ctx = self._run_tts(segments, refs, vocals)
             self._check()
 
             # 10. 配音复核（TTS 与混音之间的独立暂停点：试听、修改译文、
             #     即时重生成；复核产物存 tts_reviewed.json）
             self._stage_begin(STAGE_TTS_REVIEW)
-            if self._ws.is_done(STAGE_TTS_REVIEW):
-                segments = self._ws.load_segments(self._ws.tts_reviewed_json)
+            review_done = self._ws.is_done(STAGE_TTS_REVIEW)
+            reused_review = (
+                self._load_reusable_tts_review(segments) if review_done else None
+            )
+            if reused_review is not None:
+                segments = reused_review
                 self._skip_stage(STAGE_TTS_REVIEW)
             else:
-                # 复核标记被重置后重入（如手动改 manifest 再进复核窗口）：
-                # 优先载入上次复核结果，保留此前改过的译文
-                if self._ws.tts_reviewed_json.is_file():
-                    segments = self._ws.load_segments(self._ws.tts_reviewed_json)
+                if review_done:
+                    # 复核标记虽在，但产物与当前配音不一致（如旧版本遗留的
+                    # 过期 tts_reviewed.json、音频被删、文件损坏）：作废复核
+                    # 与混音/封装标记并重新复核，避免混音按失效路径跳过整句
+                    self._ws.reset_stages([
+                        STAGE_TTS_REVIEW, STAGE_MIX, STAGE_MUX,
+                    ])
+                segments = self._resolve_tts_review_segments(segments, tts_ctx)
                 self._review_tts(segments, tts_ctx)
             self._check()
             engine = tts_ctx.get("engine")
@@ -719,9 +739,9 @@ class PipelineRunner(QThread):
         收尾时清掉不在本次待合成集合内的残留旧文件。
 
         返回 {"engine": 已加载的 TTSEngine（全部命中缓存时为 None）,
-        "seg_refs": {索引: 参考音频}, "todo": [(索引, 分段), …]}；
-        合成完成后引擎保持加载（配音复核的即时重生成复用，避免重复加载
-        10GB 级模型），由复核阶段结束后释放。异常/取消时在本地释放后再上抛。
+        "seg_refs": {索引: 参考音频}}；合成完成后引擎保持加载（配音复核的
+        即时重生成复用，避免重复加载 10GB 级模型），由复核阶段结束后释放。
+        异常/取消时在本地释放后再上抛。
         """
         from app.pipeline.tts import (
             STRETCH_REVIEW_HIGH,
@@ -894,11 +914,135 @@ class PipelineRunner(QThread):
             _save_tts_cache(
                 self._ws, {k: v for k, v in cache.items() if k in expected},
             )
-            return {"engine": engine, "seg_refs": seg_refs, "todo": todo}
+            return {"engine": engine, "seg_refs": seg_refs}
         except BaseException:
             if engine is not None:
                 engine.unload()  # 合成中断：引擎无人接手释放，就地卸载
             raise
+
+    @staticmethod
+    def _segments_audio_complete(segments: list) -> bool:
+        """检查分段引用的配音文件是否仍全部存在（空路径视为未生成配音）。
+
+        空路径（如该句无可用参考音频，TTS 有意跳过）不算产物损坏，由混音
+        按原声兜底；非空路径指向的文件缺失才说明产物失效（如旧版本复核
+        重生成后旧文件被清理、手动删文件），需要重跑 TTS 补合成。
+        """
+        for seg in segments:
+            if getattr(seg, "deleted", False):
+                continue
+            if not str(getattr(seg, "target_text", "") or "").strip():
+                continue
+            audio = str(getattr(seg, "tts_audio_path", "") or "")
+            if audio and not Path(audio).is_file():
+                return False
+        return True
+
+    def _discard_stale_tts_review(self) -> None:
+        """TTS 重新生成前作废旧配音复核产物。
+
+        旧 tts_reviewed.json 基于旧译文/旧音频：TTS 重跑后其中大量
+        tts_audio_path 会被新命名替换（旧文件被清理或退役），若继续保留，
+        后续“复核标记被重置”的重入路径会把它当作可复用结果载入，混音时
+        因音频文件不存在而跳过整句（成品保留原声）。因此 TTS 一旦重跑，
+        复核产物与混音/封装完成标记一并失效。
+        """
+        self._ws.reset_stages([STAGE_TTS_REVIEW, STAGE_MIX, STAGE_MUX])
+        path = self._ws.tts_reviewed_json
+        if path.is_file():
+            try:
+                path.unlink()
+            except OSError as exc:
+                logger.warning("清理旧配音复核产物失败（%s）：%s", path, exc)
+
+    def _resolve_tts_review_segments(self, base_segments: list, tts_ctx: dict) -> list:
+        """决定进入配音复核时使用的分段列表。
+
+        - TTS 刚重新生成（tts_ctx 非空）：base_segments 就是当前结果，直接
+          使用，绝不再用磁盘上的旧 tts_reviewed.json 覆盖（旧文件含旧译文
+          与旧音频路径，混音会因文件不存在跳过整句而保留原声）；
+        - TTS 被跳过（如从“配音复核”重跑，tts_ctx 为空）：尝试复用与当前
+          分段一致的上次复核结果，以保留此前改过的译文；校验不通过（结构
+          已变/音频缺失/文件损坏）则忽略并退回当前 tts.json 分段。
+        """
+        if tts_ctx or not self._ws.tts_reviewed_json.is_file():
+            return base_segments
+        reused = self._load_reusable_tts_review(base_segments)
+        if reused is not None:
+            return reused
+        self._log(tr("runner.tts_review_stale"))
+        return base_segments
+
+    def _load_reusable_tts_review(self, base_segments: list) -> "list | None":
+        """尝试载入上次配音复核结果（校验通过才可复用）。
+
+        校验复核结果与当前 TTS 分段（tts.json）结构一致（条数/时间/说话人/
+        原文/删除标记）且所有应有配音的句子音频文件仍存在；任一不满足即
+        返回 None，由调用方退回当前 tts.json 分段，避免旧复核结果中的失效
+        音频路径进入混音。
+        """
+        try:
+            reviewed = self._ws.load_segments(self._ws.tts_reviewed_json)
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+        if len(reviewed) != len(base_segments):
+            return None
+        for old, new in zip(base_segments, reviewed):
+            if (
+                str(old.spk), round(float(old.start), 3),
+                round(float(old.end), 3), str(old.text), bool(old.deleted),
+            ) != (
+                str(new.spk), round(float(new.start), 3),
+                round(float(new.end), 3), str(new.text), bool(new.deleted),
+            ):
+                return None
+            if new.deleted or not str(new.target_text or "").strip():
+                continue
+            audio = str(new.tts_audio_path or "")
+            base_audio = str(old.tts_audio_path or "")
+            if audio:
+                if not Path(audio).is_file():
+                    return None
+            elif base_audio:
+                # tts.json 有配音而复核结果丢失了路径：复核产物不完整
+                return None
+        return reviewed
+
+    def _cleanup_unreferenced_tts_audio(self, segments: list) -> None:
+        """清理 tts/ 中不再被引用的旧 WAV，并收窄句级缓存。
+
+        复核重生成改为“确认后才清理旧文件”：避免取消复核时 tts.json
+        仍指向已删除的旧音频。保留集合 = 当前复核结果引用 ∪ tts.json
+        引用（保证 07 阶段产物路径仍有效，且重跑 TTS 可复用预复核音频）；
+        此前多轮重生成留下的、两处都不引用的文件才会被删除。
+        """
+        keep = {
+            Path(str(getattr(seg, "tts_audio_path", "") or "")).name
+            for seg in segments
+            if str(getattr(seg, "tts_audio_path", "") or "")
+        }
+        try:
+            for seg in self._ws.load_segments(self._ws.tts_json):
+                path = str(getattr(seg, "tts_audio_path", "") or "")
+                if path:
+                    keep.add(Path(path).name)
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        try:
+            wavs = list(self._ws.tts_dir.glob("*.wav"))
+        except OSError:
+            wavs = []
+        for wav in wavs:
+            if wav.name in keep:
+                continue
+            try:
+                wav.unlink()
+            except OSError as exc:
+                logger.warning("清理旧配音文件失败（%s）：%s", wav, exc)
+        cache = _load_tts_cache(self._ws)
+        pruned = {k: v for k, v in cache.items() if k in keep}
+        if pruned != cache:
+            _save_tts_cache(self._ws, pruned)
 
     def _review_tts(self, segments: list, tts_ctx: dict) -> None:
         """配音复核（独立暂停点）：试听、修改译文、即时重生成。
@@ -917,12 +1061,13 @@ class PipelineRunner(QThread):
         from app.pipeline.voice_pick import sentence_base_name
 
         cfg = self._cfg
-        todo = tts_ctx.get("todo")
-        if todo is None:
-            todo = [
-                (i, seg) for i, seg in enumerate(segments)
-                if not seg.deleted and str(seg.target_text).strip()
-            ]
+        # 始终以当前 segments 为准构造待复核列表：对话框就地修改的正是这些
+        # 分段对象，pre_state 对比、needs_review 清理与最终保存必须同源，
+        # 避免“对话框改了 A 列表、保存的却是 B 列表”导致编辑/重生成丢失
+        todo = [
+            (i, seg) for i, seg in enumerate(segments)
+            if not seg.deleted and str(seg.target_text).strip()
+        ]
         seg_refs = dict(tts_ctx.get("seg_refs") or {})
 
         # 参考映射缺失（TTS 复用跳过）：逐句切片优先，缺失回退说话人参考
@@ -965,10 +1110,14 @@ class PipelineRunner(QThread):
 
         if todo:
             self._log(tr("runner.tts_review_needed", count=len(todo)))
+            # 即使译文与路径未变（同文重生成会覆盖同名 WAV），只要发生过
+            # 重生成，下游混音/封装就必须失效重跑
+            regen_done = False
 
             def _regen_one(local_idx: int, progress=None) -> float:
                 """对话框内即时重生成一句（对话框后台线程调用，
                 progress 为单句进度回调，转给 TTS 引擎锚点+插值上报）。"""
+                nonlocal regen_done
                 gi, seg = todo[local_idx]
                 ref = seg_refs.get(gi)
                 if not ref:
@@ -978,7 +1127,9 @@ class PipelineRunner(QThread):
                     seg.target_text, ref, seg.duration, str(out),
                     lang=cfg.target_lang_code, progress=progress,
                 )
-                _retire_old_audio(seg, out)
+                # 不在此处删除旧音频：复核可能被取消（此时 tts.json 仍指向
+                # 旧文件），若已删旧文件，下次续跑会因路径失效跳过整句配音。
+                # 确认复核后由 _cleanup_unreferenced_tts_audio 统一清理。
                 seg.tts_audio_path = str(out)
                 seg.stretch_ratio = ratio
                 seg.needs_review = not (STRETCH_REVIEW_LOW <= ratio <= STRETCH_REVIEW_HIGH)
@@ -990,29 +1141,48 @@ class PipelineRunner(QThread):
                     "ratio": float(ratio),
                 }
                 _save_tts_cache(self._ws, entries)
+                regen_done = True
                 return ratio
 
             # 复核可能改译文/换配音文件：有变化时下游混音/封装失效重跑
             pre_state = [
                 (str(seg.tts_audio_path), seg.target_text) for seg in segments
             ]
-            self._request_review(ReviewPayload(
-                kind="tts",
-                segments=[seg for _i, seg in todo],
-                ref_map={"indices": [i for i, _seg in todo]},
-                regen_hook=_regen_one,
-                source_lang=LANG_NAMES.get(cfg.source_lang_code, cfg.source_lang_code),
-                target_lang=LANG_NAMES.get(cfg.target_lang_code, cfg.target_lang_code),
-            ))
+            try:
+                self._request_review(ReviewPayload(
+                    kind="tts",
+                    segments=[seg for _i, seg in todo],
+                    ref_map={"indices": [i for i, _seg in todo]},
+                    regen_hook=_regen_one,
+                    source_lang=LANG_NAMES.get(cfg.source_lang_code, cfg.source_lang_code),
+                    target_lang=LANG_NAMES.get(cfg.target_lang_code, cfg.target_lang_code),
+                ))
+            except BaseException:
+                # 取消/异常：已重生成的音频可能覆盖了旧文件，下游混音产物
+                # 不再可信（tts.json 与旧复核结果保持原样，可安全重入）；
+                # 复核窗口此时已关闭（取消会等当前句完成），释放引擎避免
+                # 残留 TTS 子进程继续占用显存
+                if regen_done:
+                    self._ws.reset_stages([STAGE_MIX, STAGE_MUX])
+                eng = tts_ctx.get("engine")
+                if eng is not None:
+                    try:
+                        eng.unload()
+                    finally:
+                        tts_ctx["engine"] = None
+                raise
             # 重生成已在对话框内即时完成；确认后清除待复核标记并保存
             for _i, seg in todo:
                 seg.needs_review = False
-            if [
+            if regen_done or [
                 (str(seg.tts_audio_path), seg.target_text) for seg in segments
             ] != pre_state:
                 self._ws.reset_stages([STAGE_MIX, STAGE_MUX])
 
         self._ws.save_segments(self._ws.tts_reviewed_json, segments)
+        # 复核期间重生成的新音频已落盘；确认后统一清理不再被任何句子引用
+        # 的旧配音文件（并同步收窄句级缓存）
+        self._cleanup_unreferenced_tts_audio(segments)
         self._ws.mark_done(STAGE_TTS_REVIEW)
         self._stage_end(STAGE_TTS_REVIEW)
 

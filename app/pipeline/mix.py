@@ -171,7 +171,7 @@ def mix_tracks(
       规格）为底，有配音的对白时间段用混音轨同区间覆盖（边界交叉淡化）——
       对白时段播新配音+背景，句间及无配音句子（被删除/生成失败）保留原声
       （语气词/现场氛围不丢失）。
-    tts_audio_path 为空或文件不存在的段跳过并 warning。
+    tts_audio_path 为空或文件不存在的段跳过并 warning（日志带目标译文与路径）。
     """
     # ① 基准轨
     bg, sr = sf.read(no_vocals_wav, dtype="float32", always_2d=True)
@@ -188,17 +188,24 @@ def mix_tracks(
     done = 0
     # 各句 TTS 在画布上的实际放置终点（叠加原声时确定覆盖区间用）
     placed_ends: dict[int, int] = {}
+    active = 0
+    skipped = 0
     for seg in tts_segments:
         if getattr(seg, "deleted", False):
             # 复核中删除的句子：不参与混音（叠加原声模式下保留原声）
             continue
+        active += 1
         start = float(getattr(seg, "start", 0.0))
         end = float(getattr(seg, "end", 0.0))
-        path = getattr(seg, "tts_audio_path", "") or ""
+        path = str(getattr(seg, "tts_audio_path", "") or "")
         if not path or not Path(path).is_file():
+            skipped += 1
             logger.warning(
-                "跳过无 TTS 音频的分段: start=%.3f end=%.3f text=%r",
-                start, end, str(getattr(seg, "text", ""))[:30],
+                "跳过无 TTS 音频的分段: start=%.3f end=%.3f target=%r path=%s（%s）",
+                start, end,
+                str(getattr(seg, "target_text", ""))[:60],
+                path or "<空>",
+                "文件不存在" if path else "未生成配音路径",
             )
             continue
         # ④ 读入、整形、对齐响度
@@ -221,6 +228,11 @@ def mix_tracks(
         placed_ends[id(seg)] = dst_to
         done += 1
         _report(progress, done / max(n, 1) * 0.7, f"混音配音段 {done}/{n}")
+    if skipped:
+        logger.warning(
+            "混音跳过 %d/%d 个对白分段的配音（音频路径缺失；叠加原声时这些时段保留原声）",
+            skipped, active,
+        )
     # ⑤ 与背景轨合并
     mixed = np.clip(bg + canvas, -1.0, 1.0)
     del canvas
