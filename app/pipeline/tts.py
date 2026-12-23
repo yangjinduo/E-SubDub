@@ -88,6 +88,12 @@ class TTSLoadMemoryError(RuntimeError):
     """内存/显存不足导致 TTS 加载或合成失败（换 CPU 重试只会更糟，直接失败）。"""
 
 
+class TTSSynthesisCancelled(RuntimeError):
+    """当前句合成被用户主动中止（推理子进程已立即终止）。"""
+
+    cancelled = True
+
+
 # ---------------------------------------------------------------- 环境检测
 
 def get_tts_venv_python() -> Path:
@@ -243,6 +249,11 @@ class TTSEngine:
         # 最近单句合成的 (目标时长, 墙钟耗时)：供后续合成按历史耗时
         # 插值单句进度百分比（复核窗口即时重生成时显示）
         self._synth_stats: "list[tuple[float, float]]" = []
+        # 最近成功加载的模型配置：用户中止（kill worker）后下次合成自动重载
+        self._model_dir = ""
+        self._device = ""
+        self._cancel_lock = threading.Lock()
+        self._cancel_requested = False
 
     @property
     def loaded(self) -> bool:
@@ -255,13 +266,22 @@ class TTSEngine:
         model_dir: str,
         device: str = "cpu",
         progress: Optional[ProgressCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> None:
         """启动 worker 子进程并等待模型加载完成（ready 消息）。
 
         加载期间的库日志经 stderr 回流为进度消息（界面日志可见各组件
         加载次序）；kind=memory 的致命错误抛 TTSLoadMemoryError。
+        cancel_event 置位时立即终止加载中的 worker 并抛取消异常。
         """
+        if cancel_event is not None and cancel_event.is_set():
+            raise TTSSynthesisCancelled("TTS 合成已停止")
         self.unload()
+        if cancel_event is not None and cancel_event.is_set():
+            raise TTSSynthesisCancelled("TTS 合成已停止")
+        self._set_cancel_requested(False)
+        if cancel_event is not None and cancel_event.is_set():
+            raise TTSSynthesisCancelled("TTS 合成已停止")
 
         ok, detail = tts_runtime_ready()
         if not ok:
@@ -305,17 +325,23 @@ class TTSEngine:
             env=env,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
-        self._stdout_queue = queue.Queue()
+        proc = self._proc
+        out_queue: queue.Queue = queue.Queue()
+        self._stdout_queue = out_queue
         self._stderr_lines.clear()
-        threading.Thread(target=self._drain_stdout, daemon=True).start()
-        threading.Thread(target=self._drain_stderr, daemon=True).start()
+        threading.Thread(
+            target=self._drain_stdout, args=(proc, out_queue), daemon=True,
+        ).start()
+        threading.Thread(
+            target=self._drain_stderr, args=(proc,), daemon=True,
+        ).start()
 
         report_progress(
             progress, 0.1,
             "加载 IndexTTS-2.5 权重（首次运行会自动下载辅助模型，请耐心等待）",
         )
         while True:
-            msg = self._wait_message(timeout=0.25)
+            msg = self._wait_message(timeout=0.25, cancel_event=cancel_event)
             if msg is None:
                 # 心跳：泵出库日志并承担取消检查点（消息固定，避免日志刷屏）
                 self._pump_stderr_logs(progress, frac=0.5)
@@ -333,6 +359,8 @@ class TTSEngine:
                 raise RuntimeError(f"加载 IndexTTS-2.5 失败：{error}")
             # 其余消息（理论上不会有）忽略继续等
         self._pump_stderr_logs(progress, frac=0.98)
+        self._model_dir = str(model_dir)
+        self._device = str(device)
         report_progress(progress, 1.0, "IndexTTS-2.5 加载完成")
 
     def unload(self) -> None:
@@ -351,12 +379,50 @@ class TTSEngine:
                     proc.kill()
                     proc.wait(timeout=5)
         finally:
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                try:
-                    if stream is not None:
-                        stream.close()
-                except OSError:
-                    pass
+            self._close_streams(proc)
+
+    @staticmethod
+    def _close_streams(proc: subprocess.Popen) -> None:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+
+    def cancel(self) -> None:
+        """立即中止当前合成：终止推理子进程并唤醒正在等待的 synthesize。
+
+        IndexTTS 在 worker 内同步完成整句推理，没有协作取消检查点，GPU 计算
+        也无法从外部安全中断，因此直接 kill 子进程是唯一能立刻停下的方式。
+        已记录的模型/设备配置会在下一次 synthesize 时自动重新 load。
+        """
+        self._set_cancel_requested(True)
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            self._close_streams(proc)
+
+    def _set_cancel_requested(self, value: bool) -> None:
+        with self._cancel_lock:
+            self._cancel_requested = value
+
+    def _should_cancel(self, cancel_event=None) -> bool:
+        if cancel_event is not None and cancel_event.is_set():
+            return True
+        with self._cancel_lock:
+            return self._cancel_requested
+
+    def _abort_for_cancel(self) -> None:
+        self.cancel()
 
     # ------------------------------------------------------------------ 合成
 
@@ -370,6 +436,7 @@ class TTSEngine:
         progress: Optional[ProgressCallback] = None,
         emo_vector: Optional[list] = None,
         duration_factor: float = 1.0,
+        cancel_event: Optional[threading.Event] = None,
     ) -> tuple[float, float]:
         """克隆参考音色合成一句语音，返回 (实际时长, 伸缩比)。
 
@@ -386,10 +453,28 @@ class TTSEngine:
           >1 更慢，即语速的倒数），仅自由时长模式传入；
         - progress：单句合成进度回调。worker 转发 IndexTTS 的阶段锚点
           （0 起步 / 0.1 文本处理 / 0.2+0.7·i/n 逐段生成 / 0.9 落盘），
-          锚点之间按最近历史合成耗时线性插值（0.2→0.9 主段平滑推进）。
+          锚点之间按最近历史合成耗时线性插值（0.2→0.9 主段平滑推进）；
+        - cancel_event：用户中止信号。置位后立即终止推理子进程并抛出
+          TTSSynthesisCancelled；本次取消后，下一次调用会自动重新加载模型。
+          若用户在本次调用进入前就点了停止（子进程已被 kill），入口也会
+          识别 cancel_event 而不启动合成。
         """
+        if cancel_event is not None and cancel_event.is_set():
+            raise TTSSynthesisCancelled("TTS 合成已停止")
+        self._set_cancel_requested(False)
+        if cancel_event is not None and cancel_event.is_set():
+            raise TTSSynthesisCancelled("TTS 合成已停止")
         if not self.loaded:
-            raise RuntimeError("TTS 模型未加载，请先调用 load()")
+            if not self._model_dir:
+                raise RuntimeError("TTS 模型未加载，请先调用 load()")
+            # 上一轮被「停止生成」kill 了 worker：按记录的配置自动重载
+            self.load(
+                self._model_dir, device=self._device, progress=progress,
+                cancel_event=cancel_event,
+            )
+        if cancel_event is not None and cancel_event.is_set():
+            self._abort_for_cancel()
+            raise TTSSynthesisCancelled("TTS 合成已停止")
         if not Path(ref_wav).is_file():
             raise FileNotFoundError(f"参考音频不存在: {ref_wav}")
 
@@ -403,8 +488,20 @@ class TTSEngine:
         }
         if emo_vector is not None:
             request["emo_vector"] = [float(v) for v in emo_vector]
-        self._proc.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")  # type: ignore[union-attr]
-        self._proc.stdin.flush()  # type: ignore[union-attr]
+        proc = self._proc
+        if proc is None or proc.stdin is None:
+            if self._should_cancel(cancel_event):
+                self._abort_for_cancel()
+                raise TTSSynthesisCancelled("TTS 合成已停止")
+            raise RuntimeError("TTS 模型未加载，请先调用 load()")
+        try:
+            proc.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
+            proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            if self._should_cancel(cancel_event):
+                self._abort_for_cancel()
+                raise TTSSynthesisCancelled("TTS 合成已停止") from exc
+            raise RuntimeError(f"发送 TTS 请求失败：{exc}") from exc
 
         t_start = time.perf_counter()
         expected = self._estimate_synth_seconds(
@@ -423,7 +520,7 @@ class TTSEngine:
 
         waited = 0.0
         while True:
-            msg = self._wait_message(timeout=0.5)
+            msg = self._wait_message(timeout=0.5, cancel_event=cancel_event)
             if msg is None:
                 waited += 0.5
                 self._pump_stderr_logs(None)
@@ -513,30 +610,41 @@ class TTSEngine:
 
     # ------------------------------------------------------------------ 子进程 IO
 
-    def _drain_stdout(self) -> None:
-        """后台线程：stdout → 消息队列；EOF 放入空串哨兵。"""
-        proc = self._proc
+    def _drain_stdout(self, proc, out_queue: queue.Queue) -> None:
+        """后台线程：stdout → 消息队列；退出时放入空串哨兵。"""
         if proc is None or proc.stdout is None:
+            out_queue.put("")
             return
-        for line in iter(proc.stdout.readline, ""):
-            line = line.strip()
-            if line:
-                self._stdout_queue.put(line)
-        self._stdout_queue.put("")  # EOF 哨兵（协议消息均为非空行）
+        try:
+            for line in iter(proc.stdout.readline, ""):
+                line = line.strip()
+                if line:
+                    out_queue.put(line)
+        except (OSError, ValueError):
+            pass  # 进程被 cancel/unload 强制关闭管道
+        finally:
+            out_queue.put("")  # EOF 哨兵（协议消息均为非空行）
 
-    def _drain_stderr(self) -> None:
+    def _drain_stderr(self, proc) -> None:
         """后台线程：stderr → 日志行缓冲（供泵出到界面/日志）。"""
-        proc = self._proc
         if proc is None or proc.stderr is None:
             return
-        for line in iter(proc.stderr.readline, ""):
-            self._stderr_lines.append(line)
+        try:
+            for line in iter(proc.stderr.readline, ""):
+                self._stderr_lines.append(line)
+        except (OSError, ValueError):
+            pass  # 进程被 cancel/unload 强制关闭管道
 
-    def _wait_message(self, timeout: float) -> Optional[dict]:
-        """取下一条协议消息；超时返回 None；子进程退出抛 RuntimeError。"""
+    def _wait_message(
+        self, timeout: float, cancel_event=None,
+    ) -> Optional[dict]:
+        """取下一条协议消息；超时返回 None；退出抛 RuntimeError/取消异常。"""
         try:
             line = self._stdout_queue.get(timeout=timeout)
         except queue.Empty:
+            if self._should_cancel(cancel_event):
+                self._abort_for_cancel()
+                raise TTSSynthesisCancelled("TTS 合成已停止")
             proc = self._proc
             if proc is not None and proc.poll() is not None:
                 raise RuntimeError(
@@ -544,6 +652,8 @@ class TTSEngine:
                 )
             return None
         if line == "":
+            if self._should_cancel(cancel_event):
+                raise TTSSynthesisCancelled("TTS 合成已停止")
             raise RuntimeError(f"TTS 子进程已退出：{self._stderr_text()}")
         try:
             return json.loads(line)

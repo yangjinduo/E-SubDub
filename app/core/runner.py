@@ -226,6 +226,7 @@ class ReviewPayload:
     source_lang: str = ""
     target_lang: str = ""
     regen_hook: object = None  # tts：即时重生成回调（局部行索引, progress=None → 伸缩比）
+    regen_cancel_hook: object = None  # tts：立即中止当前合成（终止推理子进程）
 
 
 @dataclass
@@ -1114,18 +1115,23 @@ class PipelineRunner(QThread):
             # 重生成，下游混音/封装就必须失效重跑
             regen_done = False
 
-            def _regen_one(local_idx: int, progress=None) -> float:
+            def _regen_one(
+                local_idx: int, progress=None, cancel_event=None,
+            ) -> float:
                 """对话框内即时重生成一句（对话框后台线程调用，
-                progress 为单句进度回调，转给 TTS 引擎锚点+插值上报）。"""
+                progress 为单句进度回调，转给 TTS 引擎锚点+插值上报；
+                cancel_event 用于立即中止当前句推理）。"""
                 nonlocal regen_done
                 gi, seg = todo[local_idx]
                 ref = seg_refs.get(gi)
                 if not ref:
                     raise RuntimeError(tr("runner.tts_no_ref", spk=seg.spk))
                 out = _tts_out_path(self._ws, seg)
+                kwargs = {"lang": cfg.target_lang_code, "progress": progress}
+                if cancel_event is not None:
+                    kwargs["cancel_event"] = cancel_event
                 _raw, ratio = engine.synthesize(
-                    seg.target_text, ref, seg.duration, str(out),
-                    lang=cfg.target_lang_code, progress=progress,
+                    seg.target_text, ref, seg.duration, str(out), **kwargs,
                 )
                 # 不在此处删除旧音频：复核可能被取消（此时 tts.json 仍指向
                 # 旧文件），若已删旧文件，下次续跑会因路径失效跳过整句配音。
@@ -1154,6 +1160,7 @@ class PipelineRunner(QThread):
                     segments=[seg for _i, seg in todo],
                     ref_map={"indices": [i for i, _seg in todo]},
                     regen_hook=_regen_one,
+                    regen_cancel_hook=getattr(engine, "cancel", None),
                     source_lang=LANG_NAMES.get(cfg.source_lang_code, cfg.source_lang_code),
                     target_lang=LANG_NAMES.get(cfg.target_lang_code, cfg.target_lang_code),
                 ))

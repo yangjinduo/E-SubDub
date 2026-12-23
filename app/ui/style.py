@@ -394,6 +394,11 @@ QPushButton#primaryButton:hover {
 QPushButton#primaryButton:pressed {
     background: ${primary_pressed_bg};
 }
+QPushButton#primaryButton:disabled {
+    background: ${btn_disabled_bg};
+    border-color: ${btn_disabled_border};
+    color: ${btn_disabled_text};
+}
 
 /* 危险操作按钮（删除） */
 QPushButton#dangerButton {

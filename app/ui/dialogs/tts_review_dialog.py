@@ -4,7 +4,8 @@
 显示全部配音句子：试听生成的配音、修改译文、即时重生成不满意的句子
 （点击"重新生成此句"或批量按钮后由 regen_hook 在后台逐句排队执行，
 生成中的句子显示"生成中…"、其余排队句显示"等待重生成"，完成后可
-再次试听或重生成）；伸缩比异常（needs_review）的句子数值以红色粗体
+再次试听或重生成；停止生成会立即终止当前推理，下次重生成自动重载模型）；
+伸缩比异常（needs_review）的句子数值以红色粗体
 标出。原文/译文列自动换行、行高随内容自适应；底部提供连续试听
 （从当前句一路播放到最后一句）。译文列右侧提供每行多步撤销；右侧
 “在线大模型优化提示词”面板可复制当前译文 JSON 交在线大模型优化后
@@ -14,6 +15,7 @@ app.core.segment.Segment 完全兼容。
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import threading
@@ -92,6 +94,26 @@ def _ratio_item(seg) -> QTableWidgetItem:
     return item
 
 
+def _accepts_cancel_event(hook) -> bool:
+    """判断 regen_hook 是否接受 cancel_event 关键字参数（兼容旧回调）。"""
+    if hook is None:
+        return False
+    try:
+        signature = inspect.signature(hook)
+    except (TypeError, ValueError):
+        return False
+    for param in signature.parameters.values():
+        if param.kind == param.VAR_KEYWORD:
+            return True
+        if (
+            param.name == "cancel_event"
+            and param.kind
+            in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY)
+        ):
+            return True
+    return False
+
+
 class TtsReviewDialog(QDialog):
     """TTS 配音复核对话框。
 
@@ -110,6 +132,7 @@ class TtsReviewDialog(QDialog):
         segments: list,
         parent=None,
         regen_hook=None,
+        regen_cancel_hook=None,
         media_name: str = "",
         source_lang: str = "",
         target_lang: str = "",
@@ -117,6 +140,8 @@ class TtsReviewDialog(QDialog):
         super().__init__(parent)
         self._segments = segments  # 全部配音句子列表，就地修改译文
         self._regen_hook = regen_hook  # 即时重生成回调：行号 → 伸缩比
+        self._regen_cancel_hook = regen_cancel_hook  # 立即中止当前合成（终止推理子进程）
+        self._regen_hook_accepts_cancel = _accepts_cancel_event(regen_hook)
         self._media_name = media_name or ""
         self._source_lang = source_lang or ""
         self._target_lang = target_lang or ""
@@ -144,6 +169,8 @@ class TtsReviewDialog(QDialog):
         self._regen_thread: threading.Thread | None = None
         self._regen_active = False
         self._regen_stop = False
+        self._regen_cancel_event = threading.Event()  # 每轮队列独立的中止信号
+        self._close_after_regen = False  # 确认关闭后等待中止收尾再关窗
 
         self._regen_started.connect(self._on_regen_started)
         self._regen_finished.connect(self._on_regen_finished)
@@ -250,13 +277,15 @@ class TtsReviewDialog(QDialog):
         self._stats_label.setStyleSheet("color: #6B7280;")
         action_row.addWidget(self._stats_label)
         self._regen_abnormal_button = QPushButton(tr("tts_review.regenerate_all"))
-        self._regen_abnormal_button.setObjectName("cardSettingButton")
         self._regen_abnormal_button.clicked.connect(self._on_select_abnormal)
         action_row.addWidget(self._regen_abnormal_button)
         self._regen_selected_button = QPushButton(tr("tts_review.regenerate_selected"))
-        self._regen_selected_button.setObjectName("cardSettingButton")
         self._regen_selected_button.clicked.connect(self._on_select_selected)
         action_row.addWidget(self._regen_selected_button)
+        self._stop_regen_button = QPushButton(tr("tts_review.stop_regen"))
+        self._stop_regen_button.setEnabled(False)
+        self._stop_regen_button.clicked.connect(self._on_stop_regen_clicked)
+        action_row.addWidget(self._stop_regen_button)
         action_row.addStretch(1)
         left_layout.addLayout(action_row)
 
@@ -318,12 +347,31 @@ class TtsReviewDialog(QDialog):
         super().accept()
 
     def reject(self) -> None:
-        """取消：队列运行中先请求停止，当前句完成后自动关闭。"""
-        if self._regen_active:
-            self._regen_stop = True
-            self._cancel_button.setEnabled(False)
+        """取消/关闭：有待重生成句子时先确认，确认后立即中止当前生成并关闭。"""
+        if self._close_after_regen:
+            return
+        if self._regen_active or self._regen_states:
+            count = self._pending_regen_count()
+            if count > 0 and not self._confirm_close_with_pending(count):
+                return
+            self._begin_close_after_regen()
             return
         super().reject()
+
+    def closeEvent(self, event) -> None:
+        """标题栏关闭按钮：与取消按钮共用待重生成确认逻辑。"""
+        if self._close_after_regen:
+            event.ignore()
+            return
+        if self._regen_active or self._regen_states:
+            count = self._pending_regen_count()
+            if count > 0 and not self._confirm_close_with_pending(count):
+                event.ignore()
+                return
+            self._begin_close_after_regen()
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     def eventFilter(self, obj, event) -> bool:
         """译文编辑框：拦截回车键保持单行；失焦时提交一次手动编辑历史。"""
@@ -411,14 +459,147 @@ class TtsReviewDialog(QDialog):
             self._regen_buttons.append(regen_button)
             self._table.setCellWidget(row, 8, regen_button)
 
+    def _pending_regen_count(self) -> int:
+        """待重生成句数（等待中 + 生成中），与统计标签口径一致。"""
+        return len(self._regen_states)
+
     def _refresh_stats(self) -> None:
         """刷新底部统计标签（总数 / 异常数 / 待重生成数）。"""
         total = len(self._segments)
         abnormal = sum(1 for seg in self._segments if getattr(seg, "needs_review", False))
-        pending = len(self._regen_states)
+        pending = self._pending_regen_count()
         self._stats_label.setText(
             tr("tts_review.stats", total=total, abnormal=abnormal, pending=pending)
         )
+
+    def _refresh_listen_button(self, row: int) -> None:
+        """试听按钮：重生成排队/生成中禁用，其余按音频文件是否存在启用。"""
+        if not (0 <= row < len(self._listen_buttons)):
+            return
+        path = str(getattr(self._segments[row], "tts_audio_path", "") or "")
+        self._listen_buttons[row].setEnabled(
+            row not in self._regen_states and bool(path) and os.path.isfile(path)
+        )
+
+    @staticmethod
+    def _clear_regen_button_style(button: QPushButton) -> None:
+        """清除按钮局部样式并重新 polish，避免残留红色前景调色板。"""
+        button.setStyleSheet("")
+        style = button.style()
+        style.unpolish(button)
+        style.polish(button)
+        button.update()
+
+    def _set_regen_busy_text(self, row: int, text: str, danger: bool = False) -> None:
+        """设置重生成按钮状态文案；生成中按表格伸缩比异常同款红色显示。"""
+        button = self._regen_buttons[row]
+        button.setText(text)
+        if danger:
+            color = tokens()["danger_text"]
+            # 生成中的按钮处于禁用态，必须同时覆盖 :disabled，否则会被
+            # 全局禁用色盖住而看不到红色
+            button.setStyleSheet(
+                f"QPushButton {{ color: {color}; }}"
+                f"QPushButton:disabled {{ color: {color}; }}"
+            )
+        else:
+            self._clear_regen_button_style(button)
+
+    def _reset_regen_row(self, row: int) -> None:
+        """恢复某行的重生成/试听/撤销按钮到空闲状态。"""
+        button = self._regen_buttons[row]
+        button.setText(tr("tts_review.regenerate_this"))
+        stopping = self._regen_active and self._regen_stop
+        button.setEnabled(not self._close_after_regen and not stopping)
+        self._clear_regen_button_style(button)
+        self._refresh_listen_button(row)
+        self._refresh_undo_button(row)
+
+    @staticmethod
+    def _norm_path(path: str) -> str:
+        try:
+            return os.path.normcase(os.path.abspath(path))
+        except (OSError, ValueError):
+            return str(path)
+
+    def _player_holds_row(self, row: int) -> bool:
+        """播放器当前加载的音源是否属于该行（含已停止但仍占用文件句柄）。"""
+        source = self._player.source()
+        if not source or not (0 <= row < len(self._segments)):
+            return False
+        path = str(getattr(self._segments[row], "tts_audio_path", "") or "")
+        return bool(path) and self._norm_path(source) == self._norm_path(path)
+
+    def _release_player_for_rows(self, rows) -> None:
+        """仅当播放器正持有待重生成句的音频时释放句柄。
+
+        其他句子的重生成不能打断当前试听/连续试听；若恰好重生成正在
+        播放的句子，则必须释放文件句柄（同名 WAV 将被覆盖），连续试听
+        会跳到下一句可播放的句子继续。
+        """
+        if not any(self._player_holds_row(r) for r in rows):
+            return
+        was_playing = self._player.is_playing()
+        current = self._continuous_index
+        self._player.release()
+        if self._continuous_playing and was_playing:
+            self._advance_continuous(current + 1)
+
+    def _confirm_close_with_pending(self, count: int) -> bool:
+        """关闭确认：确认返回 True，取消返回 False。"""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(tr("tts_review.close_confirm_title"))
+        box.setText(tr("tts_review.close_confirm_pending", count=count))
+        confirm = box.addButton(tr("common.confirm"), QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(tr("common.cancel"), QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        return box.clickedButton() is confirm
+
+    def _begin_close_after_regen(self) -> None:
+        """确认关闭：立即中止当前生成，待后台线程收尾后关窗。"""
+        self._close_after_regen = True
+        self._cancel_button.setEnabled(False)
+        self._ok_button.setEnabled(False)
+        self._stop_regen_button.setEnabled(False)
+        self._request_stop_regen()
+        if not self._regen_active:
+            self._close_after_regen = False
+            super().reject()
+
+    def _on_stop_regen_clicked(self) -> None:
+        """停止生成：丢弃未开始的排队句，并立即中止当前生成句。"""
+        if not self._regen_active:
+            return
+        self._stop_regen_button.setEnabled(False)
+        self._request_stop_regen()
+
+    def _request_stop_regen(self) -> None:
+        """请求后台队列停止：清空排队行并终止当前推理子进程。"""
+        # 先置取消信号再终止推理进程，确保即使 worker 尚未进入 hook 也会
+        # 在 synthesize 入口看到取消而放弃本轮；下一轮重新入队时使用新 Event。
+        self._regen_cancel_event.set()
+        with self._regen_lock:
+            self._regen_stop = True
+            self._regen_pending.clear()
+        waiting = [
+            row for row, state in self._regen_states.items() if state == "waiting"
+        ]
+        for row in waiting:
+            self._regen_states.pop(row, None)
+            self._reset_regen_row(row)
+        self._refresh_stats()
+        self._cancel_active_regen()
+
+    def _cancel_active_regen(self) -> None:
+        """通知引擎立即终止正在进行的合成（IndexTTS 无协作取消点，靠杀子进程）。"""
+        hook = self._regen_cancel_hook
+        if hook is None or not self._regen_active:
+            return
+        try:
+            hook()
+        except Exception:
+            pass
 
     # -------------------------------------------------------------- 内部槽
 
@@ -633,6 +814,8 @@ class TtsReviewDialog(QDialog):
     def _on_listen_clicked(self, row: int) -> None:
         """试听该句生成的配音（每次点击按当前 tts_audio_path 实时取文件，
         重生成后新文件名也能正确链接）。单句试听会中断连续试听。"""
+        if row in self._regen_states:
+            return
         self._stop_continuous()
         seg = self._segments[row]
         path = str(getattr(seg, "tts_audio_path", "") or "")
@@ -690,10 +873,13 @@ class TtsReviewDialog(QDialog):
             self._advance_continuous(self._continuous_slider.value())
 
     def _advance_continuous(self, index: int) -> None:
-        """连续试听推进到第 index 句；文件缺失时顺延下一句，直至播完。"""
+        """连续试听推进到第 index 句；跳过重生成中与文件缺失的句子，直至播完。"""
         if not self._continuous_playing:
             return
         while 0 <= index < len(self._segments):
+            if index in self._regen_states:
+                index += 1
+                continue
             seg = self._segments[index]
             path = str(getattr(seg, "tts_audio_path", "") or "")
             if path and os.path.isfile(path):
@@ -728,6 +914,8 @@ class TtsReviewDialog(QDialog):
 
     def _enqueue_regen(self, rows: list[int]) -> None:
         """把行加入重生成队列（跳过已排队/生成中的行），按需启动后台线程。"""
+        if self._close_after_regen or (self._regen_active and self._regen_stop):
+            return
         added: list[int] = []
         with self._regen_lock:
             for r in rows:
@@ -741,23 +929,30 @@ class TtsReviewDialog(QDialog):
             if start:
                 self._regen_active = True
                 self._regen_stop = False
+                cancel_event = threading.Event()
+                self._regen_cancel_event = cancel_event
                 self._regen_thread = threading.Thread(
-                    target=self._regen_worker, daemon=True,
+                    target=self._regen_worker, args=(cancel_event,), daemon=True,
                 )
         if not added:
             return
         for r in added:
             self._regen_states[r] = "waiting"
-            self._regen_buttons[r].setText(tr("tts_review.regen_waiting"))
+            self._set_regen_busy_text(r, tr("tts_review.regen_waiting"))
             self._regen_buttons[r].setEnabled(False)
+            self._refresh_listen_button(r)
             self._refresh_undo_button(r)
+        # 仅当播放器正占用待重生成句的音频时释放句柄，且必须在后台线程
+        # 开始写文件前完成，避免同名 WAV 覆盖时发生文件占用冲突
+        self._release_player_for_rows(added)
         self._ok_button.setEnabled(False)  # 生成期间不能进入下一步
+        self._stop_regen_button.setEnabled(True)
         self._ai_panel.set_apply_enabled(False)  # 生成期间不能改译文
         self._refresh_stats()
         if start:
             self._regen_thread.start()
 
-    def _regen_worker(self) -> None:
+    def _regen_worker(self, cancel_event: threading.Event) -> None:
         """后台线程：逐句调用 regen_hook 重生成（runner 线程此时阻塞在
         等待审核结果，不会并发使用 TTS 引擎）。"""
         while True:
@@ -771,53 +966,63 @@ class TtsReviewDialog(QDialog):
             try:
                 if self._regen_hook is None:
                     error = tr("tts_review.regen_unavailable")
+                elif cancel_event.is_set():
+                    # 已点击停止/确认关闭：已弹出的行不再启动合成
+                    pass
                 else:
                     # progress：经信号转回主线程，按钮上显示生成百分比
-                    ratio = self._regen_hook(
-                        row,
-                        progress=lambda frac, desc="": self._regen_progress.emit(
-                            row, float(frac),
-                        ),
-                    )
+                    def _progress(frac, desc="", _row=row):
+                        if not cancel_event.is_set():
+                            self._regen_progress.emit(_row, float(frac))
+
+                    if self._regen_hook_accepts_cancel:
+                        ratio = self._regen_hook(
+                            row, progress=_progress, cancel_event=cancel_event,
+                        )
+                    else:
+                        ratio = self._regen_hook(row, progress=_progress)
             except Exception as exc:  # noqa: BLE001 —— 单句失败不中断队列
-                error = str(exc) or exc.__class__.__name__
+                if (
+                    getattr(exc, "cancelled", False)
+                    or cancel_event.is_set()
+                    or self._regen_stop
+                ):
+                    error = ""  # 用户中止当前句：静默恢复，不弹失败提示
+                else:
+                    error = str(exc) or exc.__class__.__name__
             self._regen_finished.emit(row, ratio, error)
         self._regen_queue_done.emit()
 
     def _on_regen_started(self, row: int) -> None:
-        """主线程：该句开始生成——释放播放器句柄（同名 wav 将被覆盖）。"""
-        self._stop_continuous()  # 连续试听中先退出，避免播放被覆盖的文件
-        self._player.release()
+        """主线程：该句开始生成——只释放该句占用的播放句柄，不打断其他试听。"""
+        self._release_player_for_rows([row])
         self._regen_states[row] = "running"
-        self._regen_buttons[row].setText(tr("tts_review.regen_running"))
+        self._set_regen_busy_text(row, tr("tts_review.regen_running"), danger=True)
+        self._refresh_listen_button(row)
         self._refresh_undo_button(row)
         self._refresh_stats()
 
     def _on_regen_progress(self, row: int, frac: float) -> None:
         """主线程：生成中的句子按钮显示百分比进度（锚点+插值混合推进）。"""
-        if self._regen_states.get(row) == "running":
-            self._regen_buttons[row].setText(
-                tr("tts_review.regen_progress", percent=int(round(frac * 100)))
+        if self._regen_states.get(row) == "running" and not self._regen_stop:
+            self._set_regen_busy_text(
+                row,
+                tr("tts_review.regen_progress", percent=int(round(frac * 100))),
+                danger=True,
             )
 
     def _on_regen_finished(self, row: int, ratio, error: str) -> None:
         """主线程：该句生成完成——恢复按钮并刷新伸缩比/试听/统计。"""
         self._regen_states.pop(row, None)
-        self._regen_buttons[row].setText(tr("tts_review.regenerate_this"))
-        self._regen_buttons[row].setEnabled(True)
+        self._reset_regen_row(row)
         seg = self._segments[row]
         if not error:
             self._table.setItem(row, 6, _ratio_item(seg))
-            path = str(getattr(seg, "tts_audio_path", "") or "")
-            self._listen_buttons[row].setEnabled(
-                bool(path) and os.path.isfile(path)
-            )
-        else:
+        elif not self._close_after_regen:
             QMessageBox.warning(
                 self, tr("tts_review.regen_failed_title"),
                 tr("tts_review.regen_failed", index=row + 1, error=error),
             )
-        self._refresh_undo_button(row)
         self._refresh_stats()
 
     def _on_regen_queue_done(self) -> None:
@@ -825,23 +1030,26 @@ class TtsReviewDialog(QDialog):
         with self._regen_lock:
             restart = bool(self._regen_pending) and not self._regen_stop
             if restart:
+                cancel_event = threading.Event()
+                self._regen_cancel_event = cancel_event
                 self._regen_thread = threading.Thread(
-                    target=self._regen_worker, daemon=True,
+                    target=self._regen_worker, args=(cancel_event,), daemon=True,
                 )
+            else:
+                self._regen_pending.clear()
+                self._regen_stop = False
         if restart:
             self._regen_thread.start()
             return
         self._regen_active = False
         self._regen_states.clear()
-        for button in self._regen_buttons:
-            button.setText(tr("tts_review.regenerate_this"))
-            button.setEnabled(True)
-        for row in range(len(self._undo_buttons)):
-            self._refresh_undo_button(row)
+        for row in range(len(self._regen_buttons)):
+            self._reset_regen_row(row)
         self._ai_panel.set_apply_enabled(True)
         self._ok_button.setEnabled(True)
         self._cancel_button.setEnabled(True)
+        self._stop_regen_button.setEnabled(False)
         self._refresh_stats()
-        if self._regen_stop:
-            self._regen_stop = False
+        if self._close_after_regen:
+            self._close_after_regen = False
             super().reject()
