@@ -664,10 +664,9 @@ class TtsReviewDialog(QDialog):
         self._refresh_undo_button(row)
 
     def _on_undo_clicked(self, row: int) -> None:
-        """撤销该行上一步修改：恢复修改前译文。
+        """撤销该行上一步修改：仅恢复修改前译文，不触发重新生成。
 
-        08 中若“自动重新生成”勾选，则同时把该句重新入队，保证配音与恢复
-        后的译文一致；未勾选只恢复译文。
+        “应用后自动重新生成译文有变化的句子”复选框只在「应用并刷新」时生效。
         """
         self._commit_pending_edit(row)
         history = self._undo_history[row]
@@ -676,8 +675,6 @@ class TtsReviewDialog(QDialog):
             return
         self._set_target_text(row, history.pop())
         self._refresh_undo_button(row)
-        if self._auto_regen.isChecked() and row not in self._regen_states:
-            self._enqueue_regen([row])
 
     # -------------------------------------------------------------- 在线大模型优化
 
