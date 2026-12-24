@@ -44,7 +44,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.core import sleep_guard
-from app.core.hardware import DeviceInfo, detect_device_standalone
+from app.core.hardware import DeviceInfo, detect_device_standalone, has_nvidia_gpu
 from app.core.i18n import (
     SUPPORTED_LANGUAGES,
     get_language,
@@ -372,6 +372,13 @@ class SettingsDialog(QDialog):
             missing = QLabel(tr("settings.env_missing_detail"))
             missing.setStyleSheet(f"color: {c['text_body']};")
             layout.addWidget(missing)
+        # NVIDIA 显卡驱动静态提示：只要检测到 N 卡就显示，覆盖就绪 /
+        # 缺失 / 搭建进行中所有状态（放在状态明细下方，随行重建保留）
+        if has_nvidia_gpu():
+            driver_hint = QLabel(tr("settings.env_driver_hint"))
+            driver_hint.setWordWrap(True)
+            driver_hint.setStyleSheet(f"color: {c['model_name']}; font-size: 12px;")
+            layout.addWidget(driver_hint)
         grid.addWidget(cell, 0, 2)
 
         # 列 3：操作（搭建 / 删除 / 取消）

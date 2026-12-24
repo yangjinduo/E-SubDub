@@ -76,6 +76,22 @@ def _init_startup_log() -> Path | None:
         return None
 
 
+def _sync_llama_vc_runtime() -> None:
+    """启动兜底：把随包 VC++ 三件套同步到 tools/llama.cpp。
+
+    老环境已部署时不会重走 _setup_llama，需在启动时兜底检查；在
+    Velopack 钩子与日志初始化之后、创建主窗口与启动任何子进程之前
+    静默执行。同步逻辑本身不抛异常，这里再兜一层，任何失败只写
+    启动日志、不影响启动。
+    """
+    try:
+        from app.core.vc_runtime import sync_llama_vc_runtime
+
+        sync_llama_vc_runtime(log=logging.getLogger(__name__))
+    except Exception:
+        logging.exception("启动同步 VC++ 运行库失败（已忽略，不影响启动）")
+
+
 def _crash_dialog(log_path: Path | None, exc_text: str) -> None:
     """尽力弹出启动失败错误框（冻结态无控制台，这是唯一可见线索）。"""
     try:
@@ -109,6 +125,10 @@ def main() -> int:
 
     log_path = _init_startup_log()
     logging.info("=== 启动 ===（exe=%s，argv=%s）", sys.executable, sys.argv)
+    # 启动兜底同步：将随包 VC++ 14.52 三件套同步到 tools/llama.cpp
+    # （老环境不会重新部署，避免 llama-server 从自身目录启动时触发
+    # 旧系统 MSVCP140.dll 崩溃）；异常只写启动日志，不阻塞启动
+    _sync_llama_vc_runtime()
     # 原生层崩溃（非法内存访问等）不是 Python 异常，try/except 抓不到：
     # faulthandler 注册系统级处理器，崩溃瞬间把全部线程栈写进日志。
     # 另设 20 秒看门狗：启动若卡死（无异常也无进展），自动倾倒全部

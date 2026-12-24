@@ -35,6 +35,10 @@
 #   5. 便携 CPython（python-build-standalone，随安装包分发给最终
 #      用户）：提前手动下载解压到 build\runtime\python\；缺失时
 #      脚本打印下载链接并中止（不自动下载）
+#   6. 随包 VC++ 运行库（构建唯一 DLL 来源，不依赖构建机 System32 /
+#      已安装 Redist）：build\vcredist\x64 下放置 14.52.37025.0 x64 的
+#      5 个文件（msvcp140 / _1 / _2、vcruntime140 / _1），脚本启动
+#      时校验，缺失即中止
 #
 # 用法（在项目根、已激活构建 venv 的终端中）：
 #   .\build\build_windows.ps1                # 完整构建（onedir + 更新 feed + Inno 首装包）
@@ -57,6 +61,33 @@ if ($ConfigPy -notmatch 'APP_VERSION:\s*str\s*=\s*"([^"]+)"') {
 }
 $Version = $Matches[1]
 Write-Host "== E-SubDub v$Version 构建开始 ==" -ForegroundColor Cyan
+
+# ---------- 0.5 随包 VC++ 运行库校验（唯一 DLL 来源：build\vcredist\x64） ----------
+# Windows 部分用户机器的系统 MSVCP140.dll 较旧（如 14.34），新版
+# llama-server 运行时会在 MSVCP140.dll 内触发 0xc0000005 崩溃。安装包
+# 固定随包 Visual C++ 14.52.37025.0 x64 运行库：构建期一律从仓库内
+# 该目录取文件，不使用构建机 System32 / 已安装 Redist 的版本。
+$VcRedistDir = Join-Path $BuildDir 'vcredist\x64'
+$VcRedistFiles = @(
+    'msvcp140.dll',
+    'msvcp140_1.dll',
+    'msvcp140_2.dll',
+    'vcruntime140.dll',
+    'vcruntime140_1.dll'
+)
+$VcRedistMissing = @(
+    $VcRedistFiles | Where-Object {
+        -not (Test-Path -LiteralPath (Join-Path $VcRedistDir $_) -PathType Leaf)
+    }
+)
+if ($VcRedistMissing.Count -gt 0) {
+    throw "缺少随包 VC++ 运行库文件：$VcRedistDir 下未找到 $($VcRedistMissing -join '、')。请将 14.52.37025.0 x64 的 5 个运行库文件放入该目录后重跑构建"
+}
+$VcExpectedVersion = "$((Get-Item -LiteralPath (Join-Path $VcRedistDir 'msvcp140.dll')).VersionInfo.FileVersion)".Trim()
+if ([string]::IsNullOrWhiteSpace($VcExpectedVersion)) {
+    throw "无法读取 $VcRedistDir\msvcp140.dll 的文件版本，请确认随包运行库文件完好"
+}
+Write-Host "== 随包 VC++ 运行库已校验（v$VcExpectedVersion，来源 build\vcredist\x64）==" -ForegroundColor Green
 
 # ---------- 1. 前置检查：Nuitka（版本必须钉 4.2.2，见脚本头部注释） ----------
 $NuitkaPin = '4.2.2'
@@ -163,9 +194,30 @@ $NuitkaArgs = @(
     '--include-package-data=langid'
     'app\main.py'
 )
-python -m nuitka @NuitkaArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "Nuitka 编译失败（exit $LASTEXITCODE）"
+# MSVC 默认按系统代码页（中文 Windows 为 936/GBK）解析 C 源码，而
+# Nuitka 生成的 build_definitions.h 是无 BOM 的 UTF-8；当 --product-name
+# 等元数据含中文（如「声幕（E-SubDub）」）时，多字节字符会把结尾引号
+# 一起吞掉，触发 C4819 / C2001「常量中有换行符」。通过 Nuitka 会继承
+# 的 CCFLAGS 环境变量给 MSVC 传 /utf-8（Nuitka 日志应出现
+# "Inherited CCFLAGS='/utf-8'"），不改英文产品名、也不改 Nuitka 源码。
+$PrevCcFlags = $env:CCFLAGS
+if ([string]::IsNullOrWhiteSpace($PrevCcFlags)) {
+    $env:CCFLAGS = '/utf-8'
+} elseif ($PrevCcFlags -notmatch '(^|\s)/utf-8(\s|$)') {
+    $env:CCFLAGS = "$PrevCcFlags /utf-8"
+}
+try {
+    python -m nuitka @NuitkaArgs
+    $NuitkaExit = $LASTEXITCODE
+} finally {
+    if ($null -eq $PrevCcFlags) {
+        Remove-Item Env:CCFLAGS -ErrorAction SilentlyContinue
+    } else {
+        $env:CCFLAGS = $PrevCcFlags
+    }
+}
+if ($NuitkaExit -ne 0) {
+    throw "Nuitka 编译失败（exit $NuitkaExit）"
 }
 
 # ---------- 5. 组装 onedir 发行目录 ----------
@@ -208,6 +260,60 @@ New-Item -ItemType Directory -Force -Path (Join-Path $AppDist 'runtime') | Out-N
 Copy-Item -Recurse -Force `
     -Path (Join-Path $RuntimeStaging 'python') `
     -Destination (Join-Path $AppDist 'runtime\python')
+
+# ---- 随包 VC++ 运行库（14.52.37025.0）同步 ----
+# 唯一来源 build\vcredist\x64：Nuitka 会从构建环境带入旧版运行库，
+# 这里用随包 14.52 覆盖根目录 5 个文件。
+Copy-Item -Force `
+    -Path ($VcRedistFiles | ForEach-Object { Join-Path $VcRedistDir $_ }) `
+    -Destination $AppDist
+
+# 便携 CPython 自带旧版 msvcp140/vcruntime140，三件套覆盖为 14.52
+# （应用内创建的 .venv-ml / .venv-tts 均基于该便携解释器）
+$RuntimePythonDir = Join-Path $AppDist 'runtime\python'
+$VcPythonFiles = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+Copy-Item -Force `
+    -Path ($VcPythonFiles | ForEach-Object { Join-Path $VcRedistDir $_ }) `
+    -Destination $RuntimePythonDir
+
+# shiboken6：Nuitka 会把 PySide6/shiboken6 包内旧 14.44 运行库复制到
+# $AppDist\shiboken6\，与 Shiboken.pyd 同目录会优先于根目录 14.52 加载。
+# 清理这些重复副本，统一由根目录 14.52 提供（已核对 Shiboken.pyd 仅
+# 依赖 shiboken6.abi3.dll / VCRUNTIME140(_1)，PySide6 各模块的
+# MSVCP140(_1/_2) 也从根目录解析；14.52 不再随包 codecvt_ids 且无
+# 二进制导入它，故一并清理而非保留旧版）
+$ShibokenDir = Join-Path $AppDist 'shiboken6'
+if (Test-Path -LiteralPath $ShibokenDir) {
+    Get-ChildItem -LiteralPath $ShibokenDir -File | Where-Object {
+        $_.Name -match '^(msvcp140|vcruntime140|concrt140|vccorlib140|vcomp140|vcamp140)'
+    } | Remove-Item -Force
+}
+
+# numpy.libs 内以哈希文件名（msvcp140-<hash>.dll）随 numpy 分发的旧
+# 14.40 msvcp140 副本：numpy 扩展按该文件名静态导入、不能删除，改为
+# 覆盖为随包 14.52 内容（导出符号向后兼容，文件名保持不变）
+$NumpyLibsDir = Join-Path $AppDist 'numpy.libs'
+if (Test-Path -LiteralPath $NumpyLibsDir) {
+    Get-ChildItem -LiteralPath $NumpyLibsDir -File -Filter 'msvcp140-*.dll' | ForEach-Object {
+        Copy-Item -Force `
+            -LiteralPath (Join-Path $VcRedistDir 'msvcp140.dll') `
+            -Destination $_.FullName
+    }
+}
+
+# 验收审计：发行目录内所有 VC++ 运行库副本必须为随包版本（防止后续
+# 依赖升级再次混入旧版；发现残留直接中止构建）
+$VcStale = @(
+    Get-ChildItem -LiteralPath $AppDist -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^(msvcp140|vcruntime140|concrt140|vccorlib140|vcomp140|vcamp140)' } |
+        Where-Object { $_.VersionInfo.FileVersion -notlike "$VcExpectedVersion*" }
+)
+if ($VcStale.Count -gt 0) {
+    $StaleList = ($VcStale | ForEach-Object {
+        "{0}（{1}）" -f $_.FullName.Substring($AppDist.Length + 1), $_.VersionInfo.FileVersion
+    }) -join '；'
+    throw "发行目录仍包含非 $VcExpectedVersion 的 VC++ 运行库副本：$StaleList"
+}
 
 Write-Host "== onedir 发行目录就绪：$AppDist ==" -ForegroundColor Green
 

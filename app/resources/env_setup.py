@@ -62,6 +62,7 @@ from PySide6.QtCore import QObject, QThread, Signal
 from app.core.config import AppConfig, is_frozen, sanitized_subprocess_env
 from app.core.hardware import DeviceInfo
 from app.core.i18n import tr
+from app.core.vc_runtime import sync_llama_vc_runtime
 from app.pipeline.llm_engine import resolve_llama_server_exe
 from app.pipeline.ml_client import (
     ML_VENV_DIR,
@@ -912,6 +913,14 @@ class _EnvSetupThread(QThread):
 
         if not resolve_llama_server_exe():
             raise RuntimeError("llama-server 已解压但未被识别，请检查 tools/llama.cpp 目录")
+
+        # 随包 VC++ 14.52 三件套同步到 llama.cpp：llama-server 从自身
+        # 目录启动时可能加载不到应用根目录的 vcruntime140_1.dll 等；
+        # 仅升不降，失败只记 deploy 日志，不判整个部署失败
+        try:
+            sync_llama_vc_runtime(LLAMA_TOOLS_DIR, log=self._dlog)
+        except Exception:  # noqa: BLE001 - 同步兜底不得影响部署结果
+            self._dlog.exception("[LLAMA] 同步 VC++ 运行库失败（已忽略）")
 
     def _download_and_extract_asset(self, asset: dict, tools_dir: Path) -> None:
         """下载发布资产（gh-proxy 优先，直连兜底）并解压到 tools/llama.cpp/。"""

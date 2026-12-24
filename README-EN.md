@@ -33,6 +33,10 @@ Text-to-Speech:
 
 ![Text-to-Speech](assets/text-to-speech.png)
 
+Online LLM Translation Optimization:
+
+![Online LLM Translation Optimization](assets/online-llm-optimize.png)
+
 Settings:
 
 ![Settings](assets/settings.png)
@@ -63,6 +67,7 @@ Settings:
   - Dubbing review: audition each sentence, edit translations, and re-generate dubbing;
   - Speech review (Text-to-Speech): audition / play continuously, delete sentences, change emotions from the emotion column with instant re-generation;
   - You can also skip all manual review and run batch tasks.
+- **Online LLM translation optimization**: The Translation Review and Dubbing Review dialogs include an "Online LLM prompt optimization" panel. Fill in the media introduction and optimization instructions, copy the introduction, prompt, and current line-by-line translation JSON to the clipboard in one click, and paste it into any online LLM for optimization; then paste the reply back (change notes + JSON, or just the JSON) and click "Apply and refresh" to automatically match and write the revised translations back by ID / timestamp, with per-line undo. In Dubbing Review you can also enable "Auto-regenerate changed lines after applying" to immediately regenerate dubbing for changed lines. Clipboard-only workflow — no API key required.
 - **Task queue with checkpoint resume**: Each task's working directory records stage states in manifest.json; the task list is persisted (restored automatically on restart), the "Continue" button in the main window re-queues interrupted / failed / cancelled tasks in one click, and the "Stop" button aborts the whole queue (without affecting the in-task-window "Stop", which stops only the current task while the queue continues).
 - **Stage result viewers**: Click a completed stage card in the task window to open its result viewer — segment table audition, per-sentence synthesis results, final packaging preview (original video / dubbed video side-by-side playback + bilingual subtitle panel), etc. — with one-click re-run of that stage.
 - **Bilingual subtitles**: Generates an SRT file with source + target languages; the preview panel shows start/end times beside each subtitle and auto-scrolls with playback progress.
@@ -237,19 +242,24 @@ Each task writes its output stage by stage, in pipeline order, under its working
 
 ```
 app/
-├── main.py                  # Application entry: QApplication, global styles, window icon
+├── main.py                  # App entry: startup log fallback, VC++ runtime sync on launch, QApplication, global styles, window icon
 ├── core/                    # Core logic (UI-independent)
-│   ├── config.py            # Global config: app name / version / directory paths / LOGO
-│   ├── i18n.py              # Lightweight bilingual dictionary + tr() + language preference persistence
-│   ├── hardware.py          # Inference device detection (CUDA / MPS / CPU)
+│   ├── config.py            # Global config: app name / version / directory paths (dev, Velopack install layout) / LOGO
+│   ├── i18n.py              # Lightweight bilingual dictionary + tr() + global settings (language / theme, etc.) persistence
+│   ├── hardware.py          # Inference device detection (CUDA / MPS / CPU) + NVIDIA GPU detection
 │   ├── ffmpeg.py            # Bundled FFmpeg path resolution (per platform)
 │   ├── segment.py           # Segment data structures (sentences / speakers / timeline)
 │   ├── workspace.py         # Working directory management: stage states in manifest, checkpoint resume
-│   ├── runner.py            # Pipeline engine: stage scheduling, skip completed, invalidate downstream
+│   ├── runner.py            # Pipeline engine: stage scheduling, skip completed, invalidate downstream, review pause points
 │   ├── tts_runner.py        # Text-to-speech pipeline engine (split → synthesize → speech review → packaging)
 │   ├── langid_util.py       # Automatic text language identification (langid, graceful degradation if missing)
+│   ├── ai_prompt.py         # Online LLM translation optimization: parse reply JSON + match back to rows by id / timeline
 │   ├── task_store.py        # Task list persistence: atomic writes to tasks.json / restore on launch
-│   └── task_manager.py      # Task queue: thread lifecycle, task window management
+│   ├── task_manager.py      # Task queue: serial scheduling, thread lifecycle, task window management
+│   ├── sleep_guard.py       # Sleep guard: keep the system awake during tasks / downloads / environment setup
+│   ├── updater.py           # In-app updates: Velopack + GitHub Releases / mirror / local-directory sources
+│   ├── updater_net.py       # Update transport: requests-based feed / nupkg download (system proxy, timeouts, cancel, verify)
+│   └── vc_runtime.py        # Bundled VC++ runtime sync: upgrade-only, syncs the three DLLs into tools/llama.cpp
 ├── pipeline/                # Pipeline stage implementations
 │   ├── audio_extract.py     # 01 audio extraction
 │   ├── separate.py          # 02 vocal separation (Demucs)
@@ -259,7 +269,7 @@ app/
 │   ├── ml_worker.py         # ML subprocess worker (runs in .venv-ml when frozen)
 │   ├── translate.py         # 05 translation (including the second Homura duration-correction pass)
 │   ├── subtitle.py          # SRT subtitle generation (internal stage)
-│   ├── voice_pick.py        # 07 reference voice picking
+│   ├── voice_pick.py        # 07 reference voice picking & per-sentence slicing
 │   ├── tts.py               # 07 dubbing synthesis (IndexTTS-2.5, separate-venv subprocess)
 │   ├── tts_worker.py        # TTS subprocess worker
 │   ├── mix.py               # 09 mixing
@@ -267,26 +277,52 @@ app/
 │   ├── llm_engine.py        # llama.cpp llama-server process management (translation inference service)
 │   └── base.py              # Stage common base / utilities
 ├── resources/               # Resource management
-│   ├── model.py             # Registration / status detection / deletion of the six resources
-│   ├── downloader.py        # ModelScope model downloader
+│   ├── model.py             # Resource registration (incl. TTS auxiliary models) / status detection / deletion
+│   ├── downloader.py        # Model downloader: direct HTTP to ModelScope / hf-mirror, resumable downloads, multi-level fallback
 │   ├── env_setup.py         # Runtime environment setup (.venv-ml, .venv-tts, llama.cpp download)
-│   ├── deploy_log.py        # Deployment log: full record of environment setup (deploy-DATE.log)
-│   └── logo/                # App LOGO (.ico / .icns)
+│   ├── deploy_log.py        # Deployment log: full record of environment setup / model downloads (deploy-DATE.log)
+│   ├── icons/               # UI SVG icons (tinted per theme)
+│   └── logo/                # App LOGO (.ico / .icns / .png)
 └── ui/                      # PySide6 interface
-    ├── main_window.py       # Main window: resource status bar + task list (three task entries) + system monitor
-    ├── style.py             # Global QSS styles
-    ├── widgets/             # Task list, resource status bar, import area, task settings, TTS task settings,
-    │                        #   segment table, audio player, pipeline panel, subtitle panel, system monitor
-    └── dialogs/             # Three task windows, settings, text/translation/dubbing/TTS speech review,
-                             #   voice management, TTS editing, stage result viewers
+    ├── main_window.py       # Main window: resource status bar + task list + startup background probe + system monitor + footer
+    ├── style.py             # Light / dark dual themes (QSS + explicit QPalette)
+    ├── updater_flow.py      # Auto-update UI orchestration: background check / download, confirm & progress dialogs, restart to install
+    ├── widgets/             # Reusable components
+    │   ├── resource_bar.py  # Resource status bar (runtime environment card + resource cards + settings button)
+    │   ├── task_list.py     # Task list (status / progress / resume & stop queue / context menu)
+    │   ├── import_area.py   # Media import area (drag & drop / multi-select)
+    │   ├── task_settings.py # Task settings panels (media tasks / TTS tasks)
+    │   ├── pipeline_panel.py # Pipeline step chain + overall progress + log
+    │   ├── segments_table.py # Segment table + audition (shared by text review and stage viewers)
+    │   ├── ai_prompt_panel.py # Online LLM optimization prompt panel (shared by translation / dubbing review)
+    │   ├── audio_player.py  # Audio audition bar (QtMultimedia, falls back to winsound)
+    │   ├── subtitle_panel.py # Subtitle panel (time + text, highlights follow playback)
+    │   ├── system_monitor.py # System monitor bar (CPU / memory / GPU sparklines)
+    │   └── footer_bar.py    # Footer (compliance notice / feedback email / GitHub / open-source notices)
+    └── dialogs/             # Windows and dialogs
+        ├── task_dialog.py   # Three task windows (Dubbing & Subtitles / Generate Subtitles / Text-to-Speech)
+        ├── resource_dialog.py # Unified settings dialog (language / theme / runtime environment / resources / updates / sleep)
+        ├── asr_review_dialog.py # Text review (ASR proofreading)
+        ├── translation_review_dialog.py # Translation review (with online LLM optimization panel)
+        ├── tts_review_dialog.py # Dubbing review (with online LLM optimization panel)
+        ├── tts_voice_review_dialog.py # Text-to-Speech voice review
+        ├── voice_manage_dialog.py # Speaker voice management
+        ├── tts_edit_dialog.py # TTS sentence / emotion editing
+        ├── record_ref_dialog.py # Reference audio recording
+        ├── stage_viewers.py # Stage result viewer windows (per-stage content + single-stage re-run)
+        └── open_source_dialog.py # Open-source notices dialog
 ```
 
 **Key design decisions**:
 
 - **Stage-based disk output + manifest checkpoint resume**: Each stage writes to a fixed subfolder with a completion marker; re-running a task on the same file skips completed stages, and manual edits explicitly invalidate downstream stages via the runner.
-- **Task list persistence**: tasks.json is saved atomically in the user config directory (Windows `%LOCALAPPDATA%\ESubDub\`, macOS `~/Library/Application Support/ESubDub/`), shared by the task list and global settings (UI language, voice-clone authorization); the task list is restored on launch, and tasks that were running / queued in the previous session are marked "interrupted" and await manual continuation.
+- **Task list persistence**: tasks.json is saved atomically in the user config directory (Windows `%LOCALAPPDATA%\ESubDub\`, macOS `~/Library/Application Support/ESubDub/`), shared by the task list and global settings (UI language, theme, sleep prevention, update mirror, voice-clone authorization, etc.); the task list is restored on launch, and tasks that were running / queued in the previous session are marked "interrupted" and await manual continuation. The working-directory manifest.json records stage states (the basis for checkpoint reuse) and is kept separate from the queue snapshot.
 - **Isolated inference environments (dual virtual environments)**: The transformers versions required by IndexTTS-2.5 and MOSS-Transcribe-Diarize (4.x / 5.x) are incompatible and cannot share one environment: TTS runs in a dedicated `.venv-tts` subprocess (communicating via `tts_worker`, with torch / numpy shared from the main environment or `.venv-ml` through .pth files); in the installer build the main program has no Python runtime, so ML inference (vocal separation / speech recognition) runs in another `.venv-ml` subprocess (when running from source, the main environment is reused directly). The TTS model is reused across the "generate / review" stages and released once review finishes.
 - **Externalized LLM inference**: Translation is inferred via llama.cpp's llama-server (HTTP); the service process is terminated immediately when a task is cancelled.
+- **Optional online LLM translation optimization**: Translation Review and Dubbing Review include a clipboard-only prompt panel — no API key and no network requests from the app. Reply parsing and write-back live in `app/core/ai_prompt.py` (match priority: id → start/end timestamps → array order fallback); per-line undo is supported, and Dubbing Review can auto-regenerate lines whose translation changed.
+- **In-app updates**: Velopack full / delta updates from GitHub Releases (official / mirror fallback); a custom `requests` transport follows the Windows system proxy, enforces connect / read timeouts and watchdogs, prefers delta packages and falls back to full, and degrades gracefully outside a Velopack install.
+- **Bundled VC++ runtime**: The build assembles the 14.52 x64 runtime from `build/vcredist/x64` into the app root, `runtime/python`, and `numpy.libs`, and audits the versions; at launch / setup the three DLLs are synced into `tools/llama.cpp` (upgrade-only, never raises), preventing an old system `MSVCP140.dll` from crashing llama-server.
+- **Sleep guard**: Prevents system sleep while tasks, model downloads, or environment setup are active (Windows `SetThreadExecutionState` / macOS `caffeinate`); released automatically when idle and toggleable in Settings.
 - **Thread-safe shutdown**: References are released only after task threads confirm exit, avoiding crashes from premature QThread destruction.
 
 ## Model Inventory
@@ -312,13 +348,14 @@ app/
 | Required at runtime | `.venv-ml/` | ML inference virtual environment (used by the installer build, auto-rebuilt by the app) |
 | Required at runtime | `models/` | The five models (auto-downloaded by the app, gitignored) |
 | Generated at runtime | `output/` | Task working directories and final outputs (gitignored) |
-| Development | `build\build_windows.ps1` | Windows one-click build script (Nuitka freeze + Inno Setup, see "Building the Installer") |
-| Development | `build\installer.iss` | Inno Setup installer configuration (per-user install / space check / partition selection) |
+| Development | `build\build_windows.ps1` | Windows one-click build script (Nuitka freeze + vpk pack + Inno first-install wrapper, see "Building the Installer") |
+| Development | `build\installer_velopack.iss` | Inno first-install wrapper config (wraps Velopack Setup.exe: space check / partition selection + silent --installto) |
 | Development | `build\requirements-freeze.txt` | Minimal dependency list for the frozen build (no heavy inference packages) |
 | Development | `build\runtime\` | Portable CPython staging (manually downloaded and extracted, distributed with the installer) |
-| Development | `build\dist\`, `build\work\` | Build artifacts and Nuitka intermediate directories (gitignored) |
+| Development | `build\vcredist\x64\` | Bundled Visual C++ 14.52.37025.0 x64 runtime (5 DLLs, assembled and audited by the build) |
+| Development | `build\dist\`, `build\work\` | Build artifacts (including the update-feed) and Nuitka intermediate directories (gitignored) |
 | Development | `venv/` | Main development virtual environment |
-| Development | `requirements.txt`, `.gitignore`, `安装引导打包阶段注意事项.TXT` | Dependency list / packaging-phase notes |
+| Development | `requirements.txt`, `.gitignore` | Dependency list / Git ignore rules |
 | Development | `legal\` | EULA and disclaimer, Chinese & English (referenced by the installer license page, bundled with the distribution) |
 | Testing | `test/` | e2e smoke tests, TTS probe scripts + test videos (gitignored) |
 

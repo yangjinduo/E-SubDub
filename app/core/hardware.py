@@ -153,6 +153,26 @@ def _iter_windows_gpu_names():
     return names
 
 
+def has_nvidia_gpu() -> bool:
+    """是否检测到 NVIDIA 显卡（独立于 torch 设备检测）。
+
+    Windows 复用 _iter_windows_gpu_names() 读取注册表显示适配器
+    DriverDesc，名称大小写不敏感包含 nvidia 即返回 True（双显卡笔记本
+    有独立 N 卡也算）；不依赖 DeviceInfo.device == "cuda"（那是 torch
+    检测，驱动异常或未装 CUDA 版 torch 时会回退 cpu）。macOS/Linux
+    直接返回 False；任何异常安全返回 False。
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        return any(
+            "nvidia" in str(name).lower()
+            for name in _iter_windows_gpu_names()
+        )
+    except Exception:
+        return False
+
+
 def detect_device_standalone() -> DeviceInfo:
     """不依赖 torch 的粗粒度设备检测（启动早期快速显示用）。
 

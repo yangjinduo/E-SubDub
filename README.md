@@ -33,6 +33,10 @@
 
 ![文本转语音](assets/text-to-speech.png)
 
+在线大模型优化译文：
+
+![在线大模型优化译文](assets/online-llm-optimize.png)
+
 设置：
 
 ![设置](assets/settings.png)
@@ -64,6 +68,7 @@
   - 配音复核：逐句试听、修改译文并重新生成配音；
   - 语音复核（文本转语音）：试听 / 连续试听、删除句子、点击情绪列更换情绪并即时重生成；
   - 也可跳过全部人工审核，执行批量任务。
+- **在线大模型优化译文**：译文复核与配音复核窗口内置「在线大模型优化提示词」面板，可填写音视频介绍与优化要求，一键复制介绍、提示词及当前逐句翻译 JSON，粘贴给任意在线大模型优化；将回复（含修改说明和 JSON，或仅 JSON）粘贴回来并点击「应用并刷新」，即可按序号 / 时间轴自动匹配回填译文，支持逐句撤销；配音复核中还可勾选「应用后自动重新生成译文有变化的句子」。纯剪贴板交互，无需配置 API Key。
 - **任务队列与断点续跑**：每个任务的工作目录以 manifest.json 记录各阶段状态；任务列表持久化（重启自动恢复），主窗口"继续"按钮一键把已中断 / 失败 / 已取消的任务重新入列，"停止"按钮中止整个队列（不影响任务窗口内"停止"仅停当前任务、队列继续的语义）。
 - **流程结果查看**：点击任务窗口中已完成的流程卡片，即可打开该阶段的结果查看窗口——分段表格试听、逐句合成结果、成品封装预览（原视频 / 配音视频对照播放 + 双语字幕面板）等，并支持从该流程一键重跑。
 - **双语字幕**：生成源语言 + 目标语言双语 SRT 字幕文件；预览面板中每条字幕左侧显示起止时间，并随播放进度自动高亮滚动。
@@ -251,19 +256,24 @@ GitHub Token 获取（仅方式二的命令行上传需要，网页上传和云�
 
 ```
 app/
-├── main.py                  # 应用入口：QApplication、全局样式、窗口图标
+├── main.py                  # 应用入口：启动日志兜底、VC++ 运行库启动同步、QApplication、全局样式、窗口图标
 ├── core/                    # 核心逻辑（与 UI 无关）
-│   ├── config.py            # 全局配置：应用名 / 版本 / 目录路径 / LOGO
-│   ├── i18n.py              # 轻量双语字典 + tr() + 语言偏好持久化
-│   ├── hardware.py          # 推理设备检测（CUDA / MPS / CPU）
+│   ├── config.py            # 全局配置：应用名 / 版本 / 目录路径（开发态、Velopack 安装态）/ LOGO
+│   ├── i18n.py              # 轻量双语字典 + tr() + 全局设置（语言 / 主题等）持久化
+│   ├── hardware.py          # 推理设备检测（CUDA / MPS / CPU）+ NVIDIA 显卡检测
 │   ├── ffmpeg.py            # 内置 FFmpeg 路径定位（按平台）
 │   ├── segment.py           # 分段数据结构（句子 / 说话人 / 时间轴）
 │   ├── workspace.py         # 工作目录管理：阶段状态 manifest、断点续跑
-│   ├── runner.py            # 流水线引擎：按阶段调度、跳过已完成、失效下游
+│   ├── runner.py            # 流水线引擎：按阶段调度、跳过已完成、失效下游、人工审核暂停点
 │   ├── tts_runner.py        # 文本转语音流水线引擎（分句 → 合成 → 语音复核 → 封装输出）
 │   ├── langid_util.py       # 文本语言自动识别（langid，缺失时优雅降级）
+│   ├── ai_prompt.py         # 在线大模型优化译文：解析回复 JSON + 按序号 / 时间轴匹配回填
 │   ├── task_store.py        # 任务列表持久化：tasks.json 原子写 / 启动恢复
-│   └── task_manager.py      # 任务队列：线程生命周期、任务窗口管理
+│   ├── task_manager.py      # 任务队列：串行调度、线程生命周期、任务窗口管理
+│   ├── sleep_guard.py       # 系统休眠守卫：任务 / 下载 / 环境搭建期间阻止系统休眠
+│   ├── updater.py           # 应用内自动更新：Velopack + GitHub Releases / 镜像 / 本地目录源
+│   ├── updater_net.py       # 更新传输层：requests 拉取 feed / nupkg（走系统代理、超时、取消、校验）
+│   └── vc_runtime.py        # 随包 VC++ 运行库同步：只升不降，同步三件套到 tools/llama.cpp
 ├── pipeline/                # 流水线各阶段实现
 │   ├── audio_extract.py     # 01 音频提取
 │   ├── separate.py          # 02 人声分离（Demucs）
@@ -273,7 +283,7 @@ app/
 │   ├── ml_worker.py         # ML 子进程工作端（冻结态运行于 .venv-ml）
 │   ├── translate.py         # 05 翻译（含 Homura 时长修正二遍）
 │   ├── subtitle.py          # SRT 字幕生成（内部阶段）
-│   ├── voice_pick.py        # 07 参考音色挑选
+│   ├── voice_pick.py        # 07 参考音色挑选与逐句切片
 │   ├── tts.py               # 07 配音合成（IndexTTS-2.5，独立 venv 子进程）
 │   ├── tts_worker.py        # TTS 子进程工作端
 │   ├── mix.py               # 09 混音
@@ -281,26 +291,52 @@ app/
 │   ├── llm_engine.py        # llama.cpp llama-server 进程管理（翻译推理服务）
 │   └── base.py              # 阶段公共基类 / 工具
 ├── resources/               # 资源管理
-│   ├── model.py             # 六项资源注册 / 状态检测 / 删除
-│   ├── downloader.py        # 魔搭社区模型下载器
+│   ├── model.py             # 资源注册（含声音克隆辅助模型三件套）/ 状态检测 / 删除
+│   ├── downloader.py        # 模型下载器：纯 HTTP 直连魔搭 / hf-mirror，断点续传、多级兜底
 │   ├── env_setup.py         # 运行环境搭建（.venv-ml、.venv-tts、llama.cpp 下载）
-│   ├── deploy_log.py        # 部署日志：环境搭建全过程记录（deploy日期.log）
-│   └── logo/                # 应用 LOGO（.ico / .icns）
+│   ├── deploy_log.py        # 部署日志：环境搭建 / 模型下载全过程记录（deploy日期.log）
+│   ├── icons/               # 界面 SVG 图标（随主题着色）
+│   └── logo/                # 应用 LOGO（.ico / .icns / .png）
 └── ui/                      # PySide6 界面
-    ├── main_window.py       # 主窗口：资源状态栏 + 任务列表（三类任务入口）+ 系统监视
-    ├── style.py             # 全局 QSS 样式
-    ├── widgets/             # 任务列表、资源状态栏、导入区、任务设置、TTS 任务设置、
-    │                        #   分段表格、音频播放器、流程面板、字幕面板、系统监视
-    └── dialogs/             # 三类任务窗口、设置、文本/译文/配音/TTS 语音复核、
-                             #   音色管理、TTS 编辑、阶段结果查看器
+    ├── main_window.py       # 主窗口：资源状态栏 + 任务列表 + 启动后台探测 + 系统监视 + 页脚
+    ├── style.py             # 浅色 / 深色双主题（QSS + 显式 QPalette）
+    ├── updater_flow.py      # 自动更新 UI 编排：后台检查 / 下载、确认与进度弹窗、重启安装
+    ├── widgets/             # 可复用组件
+    │   ├── resource_bar.py  # 资源状态栏（运行环境卡 + 资源卡片 + 设置按钮）
+    │   ├── task_list.py     # 任务列表（状态 / 进度 / 继续与停止队列 / 右键菜单）
+    │   ├── import_area.py   # 媒体文件导入区（拖拽 / 多选）
+    │   ├── task_settings.py # 任务设置面板（媒体任务 / TTS 任务）
+    │   ├── pipeline_panel.py # 流程步骤链 + 总进度 + 日志
+    │   ├── segments_table.py # 分段表格 + 试听（文本审核与结果查看共用）
+    │   ├── ai_prompt_panel.py # 在线大模型优化提示词面板（翻译 / 配音复核共用）
+    │   ├── audio_player.py  # 音频试听条（QtMultimedia，缺失时回退 winsound）
+    │   ├── subtitle_panel.py # 字幕面板（时间 + 字幕，随播放高亮）
+    │   ├── system_monitor.py # 系统监视栏（CPU / 内存 / GPU 折线图）
+    │   └── footer_bar.py    # 底部页脚（合规提示 / 反馈邮箱 / GitHub / 开源声明）
+    └── dialogs/             # 窗口与对话框
+        ├── task_dialog.py   # 三类任务窗口（配音与字幕 / 生成字幕 / 文本转语音）
+        ├── resource_dialog.py # 统一设置窗口（语言 / 主题 / 运行环境 / 资源管理 / 更新 / 防休眠）
+        ├── asr_review_dialog.py # 文本审核（ASR 校对）
+        ├── translation_review_dialog.py # 译文复核（含在线大模型优化面板）
+        ├── tts_review_dialog.py # 配音复核（含在线大模型优化面板）
+        ├── tts_voice_review_dialog.py # 文本转语音语音复核
+        ├── voice_manage_dialog.py # 说话人音色管理
+        ├── tts_edit_dialog.py # TTS 分句 / 情绪编辑
+        ├── record_ref_dialog.py # 录制参考音频
+        ├── stage_viewers.py # 流程结果查看窗口（各阶段定制 + 单阶段重跑）
+        └── open_source_dialog.py # 开源软件声明窗口
 ```
 
 **关键设计**：
 
 - **阶段化落盘 + manifest 断点续跑**：每阶段产物固定子夹 + 完成标记，重复执行同文件任务时跳过已完成阶段；人工修改内容后由 runner 显式失效下游阶段。
-- **任务列表持久化**：tasks.json 以原子写保存于用户配置目录（Windows `%LOCALAPPDATA%\ESubDub\`、macOS `~/Library/Application Support/ESubDub/`），任务列表与全局设置（界面语言、声音克隆授权）共用这一个文件；启动时恢复任务列表，上次运行中 / 排队中的任务标记为"已中断"，等待手动继续。
+- **任务列表持久化**：tasks.json 以原子写保存于用户配置目录（Windows `%LOCALAPPDATA%\ESubDub\`、macOS `~/Library/Application Support/ESubDub/`），任务列表与全局设置（界面语言、主题、防休眠、更新加速镜像、声音克隆授权等）共用这一个文件；启动时恢复任务列表，上次运行中 / 排队中的任务标记为"已中断"，等待手动继续。工作夹内 manifest.json 记录阶段状态（断点复用的依据），与队列快照职责分离。
 - **推理环境隔离（双虚拟环境）**：IndexTTS-2.5 与 MOSS-Transcribe-Diarize 所依赖的 transformers 版本（4.x / 5.x）不兼容，不能合用一个环境：TTS 运行于独立 `.venv-tts` 子进程（经 `tts_worker` 通信，torch / numpy 经 .pth 共享主环境或 `.venv-ml`）；安装包形态主程序无 Python 运行时，ML 推理（人声分离 / 语音识别）另建 `.venv-ml` 子进程运行（源码运行直接复用主环境）。TTS 模型跨「生成 / 复核」两阶段复用，复核结束统一释放。
 - **LLM 推理外置**：翻译经 llama.cpp 的 llama-server（HTTP）推理，取消任务时立即终止服务进程。
+- **在线大模型优化译文（可选）**：译文复核 / 配音复核内置剪贴板式提示词面板，不配置 API Key、不发起网络请求；大模型回复的解析与回填由 `app/core/ai_prompt.py` 完成（匹配优先级：id → 起止时间 → 数量一致时按数组顺序兜底），支持逐句撤销，配音复核可勾选自动重新生成译文有变化的句子。
+- **应用内自动更新**：Velopack 全量 / 增量更新 + GitHub Releases（官方 / 镜像互备）；自建 `requests` 传输层走系统代理、带连接 / 读超时与看门狗，增量优先、失败回退全量，非 Velopack 安装环境优雅降级。
+- **随包 VC++ 运行库保障**：构建时将 `build/vcredist/x64` 中的 14.52 x64 运行库组装到程序根目录、`runtime/python` 与 `numpy.libs` 并审计版本；启动与部署阶段把三件套同步到 `tools/llama.cpp`（只升不降、永不抛异常），避免旧系统 `MSVCP140.dll` 导致 llama-server 崩溃。
+- **系统休眠守卫**：任务、模型下载或环境搭建进行期间阻止系统休眠（Windows `SetThreadExecutionState` / macOS `caffeinate`），活动结束自动解除，可在设置窗口关闭。
 - **线程安全退出**：任务线程退出确认后才释放引用，避免 QThread 提前析构导致的崩溃。
 
 ## 模型清单
@@ -332,9 +368,10 @@ app/
 | 开发用   | `build\installer_velopack.iss`                     | Inno 首装包配置（向导包装 Velopack Setup.exe：空间检查 / 分区选择 + --installto 静默落盘） |
 | 开发用   | `build\requirements-freeze.txt`                    | 冻结构建最小依赖清单（不含推理大件）                                                 |
 | 开发用   | `build\runtime\`                                   | 便携 CPython 暂存（手动下载解压，随安装包分发）                                       |
+| 开发用   | `build\vcredist\x64\`                              | 随包固化的 Visual C++ 14.52.37025.0 x64 运行库（5 个 DLL，构建时组装并审计）         |
 | 开发用   | `build\dist\`、`build\work\`                        | 构建产物（含 update-feed 更新 feed）与 Nuitka 中间目录（gitignore）                |
 | 开发用   | `venv/`                                            | 主开发虚拟环境                                                            |
-| 开发用   | `requirements.txt`、`.gitignore`、`安装引导打包阶段注意事项.TXT` | 依赖清单 / 打包阶段备忘                                                      |
+| 开发用   | `requirements.txt`、`.gitignore`                    | 依赖清单 / Git 忽略配置                                                    |
 | 开发用   | `legal\`                                           | 用户协议（EULA）与免责声明中英文版（安装向导许可页引用，随包分发）                                |
 | 测试    | `test/`                                            | e2e 冒烟、TTS 探针脚本 + 测试视频（gitignore）                                  |
 
