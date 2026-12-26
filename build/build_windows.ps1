@@ -43,10 +43,16 @@
 # 用法（在项目根、已激活构建 venv 的终端中）：
 #   .\build\build_windows.ps1                # 完整构建（onedir + 更新 feed + Inno 首装包）
 #   .\build\build_windows.ps1 -SkipInstaller # 只产裸 onedir（跳过 vpk pack 与 Inno 全部步骤）
+#   .\build\build_windows.ps1 -SkipNuitka    # 复用上次已组装好的 build\dist\ESubDub，跳过
+#                                            # Nuitka 编译与 onedir 组装（上次在 vpk / Inno
+#                                            # 阶段中断后续跑可省 10-40 分钟；可叠加 -SkipInstaller）
 # ====================================================================
 
 param(
-    [switch]$SkipInstaller
+    [switch]$SkipInstaller,
+    # 跳过 Nuitka 编译与 onedir 组装，直接复用现有 build\dist\ESubDub
+    # （仅当上次构建已走完第 5 步、中断在第 6 步 vpk / Inno 时可用）
+    [switch]$SkipNuitka
 )
 
 $ErrorActionPreference = 'Stop'
@@ -90,13 +96,16 @@ if ([string]::IsNullOrWhiteSpace($VcExpectedVersion)) {
 Write-Host "== 随包 VC++ 运行库已校验（v$VcExpectedVersion，来源 build\vcredist\x64）==" -ForegroundColor Green
 
 # ---------- 1. 前置检查：Nuitka（版本必须钉 4.2.2，见脚本头部注释） ----------
-$NuitkaPin = '4.2.2'
-$NuitkaVersion = (python -m nuitka --version 2>$null | Select-Object -First 1)
-if ([string]::IsNullOrWhiteSpace("$NuitkaVersion")) {
-    throw "未检测到 Nuitka。请在构建环境执行：pip install -r build\requirements-freeze.txt nuitka==$NuitkaPin"
-}
-if ("$NuitkaVersion".Trim() -ne $NuitkaPin) {
-    throw "当前 Nuitka 为 $NuitkaVersion，必须钉死 $NuitkaPin（4.3 会造成冻结态安装包双击即崩）。请执行：pip install nuitka==$NuitkaPin"
+# -SkipNuitka 时不重新编译，构建环境没装 Nuitka 也应能跑打包阶段，故整体跳过
+if (-not $SkipNuitka) {
+    $NuitkaPin = '4.2.2'
+    $NuitkaVersion = (python -m nuitka --version 2>$null | Select-Object -First 1)
+    if ([string]::IsNullOrWhiteSpace("$NuitkaVersion")) {
+        throw "未检测到 Nuitka。请在构建环境执行：pip install -r build\requirements-freeze.txt nuitka==$NuitkaPin"
+    }
+    if ("$NuitkaVersion".Trim() -ne $NuitkaPin) {
+        throw "当前 Nuitka 为 $NuitkaVersion，必须钉死 $NuitkaPin（4.3 会造成冻结态安装包双击即崩）。请执行：pip install nuitka==$NuitkaPin"
+    }
 }
 
 # ---------- 2. 目录准备 ----------
@@ -112,11 +121,13 @@ New-Item -ItemType Directory -Force -Path $DistDir, $WorkDir, $RuntimeStaging | 
 # 解压（Win10+ 自带 tar，压缩包内自带顶层 python 文件夹）：
 #     tar -xzf cpython-*-install_only_stripped.tar.gz -C build\runtime
 # 最终 python.exe 必须位于 build\runtime\python\python.exe。
-$PyExe = Join-Path $RuntimeStaging 'python\python.exe'
-if (Test-Path $PyExe) {
-    Write-Host "== 便携 CPython 已就绪（build\runtime\python）==" -ForegroundColor Green
-} else {
-    Write-Host @"
+# -SkipNuitka 不重新组装 onedir，便携 CPython 已随上次组装进入 dist，不再要求暂存目录存在
+if (-not $SkipNuitka) {
+    $PyExe = Join-Path $RuntimeStaging 'python\python.exe'
+    if (Test-Path $PyExe) {
+        Write-Host "== 便携 CPython 已就绪（build\runtime\python）==" -ForegroundColor Green
+    } else {
+        Write-Host @"
 未找到便携 CPython（$PyExe）。
 
 请手动下载 python-build-standalone（CPython 3.13.5）并解压到 build\runtime\：
@@ -133,176 +144,208 @@ if (Test-Path $PyExe) {
   macOS Intel：
   https://github.com/astral-sh/python-build-standalone/releases/download/20250723/cpython-3.13.5+20250723-x86_64-apple-darwin-install_only_stripped.tar.gz
 "@ -ForegroundColor Yellow
-    throw "便携 CPython 未就绪：请按上述链接手动下载解压后重跑构建"
+        throw "便携 CPython 未就绪：请按上述链接手动下载解压后重跑构建"
+    }
 }
 
 # ---------- 4. Nuitka standalone（onedir） ----------
 # 只编译主程序与 UI：推理大件全部在应用内子进程环境搭建，安装包
 # 目标体积数百 MB（模型 15 GB+ 由应用内下载器完成）。
 $MainDist = Join-Path $WorkDir 'main.dist'
-if (Test-Path $MainDist) { Remove-Item -Recurse -Force $MainDist }
+if ($SkipNuitka) {
+    Write-Host "== 已按 -SkipNuitka 跳过 Nuitka 编译（约省 10-40 分钟）==" -ForegroundColor Yellow
+} else {
+    if (Test-Path $MainDist) { Remove-Item -Recurse -Force $MainDist }
 
-Write-Host "== Nuitka 编译主程序（standalone / onedir，约 10-40 分钟）==" -ForegroundColor Cyan
-$NuitkaArgs = @(
-    '--standalone'
-    # 自动下载构建工具（ziglang / ccache / dependency walker；本机无
-    # MSVC 时自动下载 MinGW64 编译器）
-    '--assume-yes-for-downloads'
-    "--output-dir=$WorkDir"
-    '--output-filename=ESubDub.exe'
-    '--enable-plugin=pyside6'
-    # Qt 多媒体后端插件（PySide6\plugins\multimedia 的 ffmpeg /
-    # windows media 后端 DLL）：QMediaPlayer 试听与视频播放必需，
-    # 不在 pyside6 插件的 sensible 默认集内——缺它时 QtMultimedia
-    # 模块可导入、播放器可构造，但 play() 无后端静默失败（实测
-    # 冻结包各试听点全部无法播放，dist 内 qt-plugins 无 multimedia）
-    # 注意选项名全小写：--include-qt-plugins（大写 Qt 会被 Nuitka
-    # 直接判为未知选项退出）
-    '--include-qt-plugins=sensible,multimedia'
-    '--windows-console-mode=disable'
-    '--windows-icon-from-ico=app\resources\logo\E-SubDub.ico'
-    '--company-name=ESubDub'
-    '--product-name=声幕（E-SubDub）'
-    "--file-version=$Version"
-    "--product-version=$Version"
-    '--file-description=极简字幕与 AI 配音生成工具'
-    '--copyright=E-SubDub Contributors'
-    # ---- 构建环境可能装有推理大件（如复用开发主环境 venv 打包）：
-    #      冻结态主程序运行时绝不 import 它们（推理全部在 .venv-ml /
-    #      .venv-tts 子进程），显式排除，防止 Nuitka 静态跟随
-    #      hardware.py dev 分支的 import torch 把 2.7 GB torch 编入
-    '--nofollow-import-to=torch*'
-    '--nofollow-import-to=transformers*'
-    '--nofollow-import-to=demucs*'
-    '--nofollow-import-to=silero_vad*'
-    '--nofollow-import-to=onnxruntime*'
-    # ---- worker 脚本：以数据文件随包分发，运行时由各自 venv 的
-    #      Python 子进程执行（冻结态 app 包无磁盘源码，不能 import）
-    '--include-data-files=app\pipeline\ml_worker.py=app\pipeline\ml_worker.py'
-    '--include-data-files=app\pipeline\tts_worker.py=app\pipeline\tts_worker.py'
-    # ---- 界面资源（图标 / LOGO）与内置 ffmpeg
-    '--include-data-dir=app\resources\icons=app\resources\icons'
-    '--include-data-dir=app\resources\logo=app\resources\logo'
-    '--include-data-files=libs\windows\ffmpeg.exe=libs\windows\ffmpeg.exe'
-    # 注意：torchaudio 垫片不得随包分发！冻结态 .venv-ml / .venv-tts
-    # 均安装真包（2.8.0 剥离 C 扩展），应用根目录若存在垫片目录，凡以
-    # 应用目录为 CWD 的子进程（python -c 冒烟测试等，sys.path[0]=CWD）
-    # 会优先导入垫片（其 resample 依赖 scipy，venv 内未装）→ 误报
-    # ImportError 掩盖真实状态（实测见 deploy 日志 2026-10-17）
-    # ---- 带包数据的第三方库（CA 证书 / 语言识别模型）
-    '--include-package-data=certifi'
-    '--include-package-data=langid'
-    'app\main.py'
-)
-# MSVC 默认按系统代码页（中文 Windows 为 936/GBK）解析 C 源码，而
-# Nuitka 生成的 build_definitions.h 是无 BOM 的 UTF-8；当 --product-name
-# 等元数据含中文（如「声幕（E-SubDub）」）时，多字节字符会把结尾引号
-# 一起吞掉，触发 C4819 / C2001「常量中有换行符」。通过 Nuitka 会继承
-# 的 CCFLAGS 环境变量给 MSVC 传 /utf-8（Nuitka 日志应出现
-# "Inherited CCFLAGS='/utf-8'"），不改英文产品名、也不改 Nuitka 源码。
-$PrevCcFlags = $env:CCFLAGS
-if ([string]::IsNullOrWhiteSpace($PrevCcFlags)) {
-    $env:CCFLAGS = '/utf-8'
-} elseif ($PrevCcFlags -notmatch '(^|\s)/utf-8(\s|$)') {
-    $env:CCFLAGS = "$PrevCcFlags /utf-8"
-}
-try {
-    python -m nuitka @NuitkaArgs
-    $NuitkaExit = $LASTEXITCODE
-} finally {
-    if ($null -eq $PrevCcFlags) {
-        Remove-Item Env:CCFLAGS -ErrorAction SilentlyContinue
-    } else {
-        $env:CCFLAGS = $PrevCcFlags
+    Write-Host "== Nuitka 编译主程序（standalone / onedir，约 10-40 分钟）==" -ForegroundColor Cyan
+    $NuitkaArgs = @(
+        '--standalone'
+        # 自动下载构建工具（ziglang / ccache / dependency walker；本机无
+        # MSVC 时自动下载 MinGW64 编译器）
+        '--assume-yes-for-downloads'
+        "--output-dir=$WorkDir"
+        '--output-filename=ESubDub.exe'
+        '--enable-plugin=pyside6'
+        # Qt 多媒体后端插件（PySide6\plugins\multimedia 的 ffmpeg /
+        # windows media 后端 DLL）：QMediaPlayer 试听与视频播放必需，
+        # 不在 pyside6 插件的 sensible 默认集内——缺它时 QtMultimedia
+        # 模块可导入、播放器可构造，但 play() 无后端静默失败（实测
+        # 冻结包各试听点全部无法播放，dist 内 qt-plugins 无 multimedia）
+        # 注意选项名全小写：--include-qt-plugins（大写 Qt 会被 Nuitka
+        # 直接判为未知选项退出）
+        '--include-qt-plugins=sensible,multimedia'
+        '--windows-console-mode=disable'
+        '--windows-icon-from-ico=app\resources\logo\E-SubDub.ico'
+        '--company-name=ESubDub'
+        '--product-name=声幕（E-SubDub）'
+        "--file-version=$Version"
+        "--product-version=$Version"
+        '--file-description=极简字幕与 AI 配音生成工具'
+        '--copyright=E-SubDub Contributors'
+        # ---- 构建环境可能装有推理大件（如复用开发主环境 venv 打包）：
+        #      冻结态主程序运行时绝不 import 它们（推理全部在 .venv-ml /
+        #      .venv-tts 子进程），显式排除，防止 Nuitka 静态跟随
+        #      hardware.py dev 分支的 import torch 把 2.7 GB torch 编入
+        '--nofollow-import-to=torch*'
+        '--nofollow-import-to=transformers*'
+        '--nofollow-import-to=demucs*'
+        '--nofollow-import-to=silero_vad*'
+        '--nofollow-import-to=onnxruntime*'
+        # ---- worker 脚本：以数据文件随包分发，运行时由各自 venv 的
+        #      Python 子进程执行（冻结态 app 包无磁盘源码，不能 import）
+        '--include-data-files=app\pipeline\ml_worker.py=app\pipeline\ml_worker.py'
+        '--include-data-files=app\pipeline\tts_worker.py=app\pipeline\tts_worker.py'
+        # ---- 界面资源（图标 / LOGO）与内置 ffmpeg
+        '--include-data-dir=app\resources\icons=app\resources\icons'
+        '--include-data-dir=app\resources\logo=app\resources\logo'
+        '--include-data-files=libs\windows\ffmpeg.exe=libs\windows\ffmpeg.exe'
+        # 注意：torchaudio 垫片不得随包分发！冻结态 .venv-ml / .venv-tts
+        # 均安装真包（2.8.0 剥离 C 扩展），应用根目录若存在垫片目录，凡以
+        # 应用目录为 CWD 的子进程（python -c 冒烟测试等，sys.path[0]=CWD）
+        # 会优先导入垫片（其 resample 依赖 scipy，venv 内未装）→ 误报
+        # ImportError 掩盖真实状态（实测见 deploy 日志 2026-10-17）
+        # ---- 带包数据的第三方库（CA 证书 / 语言识别模型）
+        '--include-package-data=certifi'
+        '--include-package-data=langid'
+        'app\main.py'
+    )
+    # MSVC 默认按系统代码页（中文 Windows 为 936/GBK）解析 C 源码，而
+    # Nuitka 生成的 build_definitions.h 是无 BOM 的 UTF-8；当 --product-name
+    # 等元数据含中文（如「声幕（E-SubDub）」）时，多字节字符会把结尾引号
+    # 一起吞掉，触发 C4819 / C2001「常量中有换行符」。通过 Nuitka 会继承
+    # 的 CCFLAGS 环境变量给 MSVC 传 /utf-8（Nuitka 日志应出现
+    # "Inherited CCFLAGS='/utf-8'"），不改英文产品名、也不改 Nuitka 源码。
+    $PrevCcFlags = $env:CCFLAGS
+    if ([string]::IsNullOrWhiteSpace($PrevCcFlags)) {
+        $env:CCFLAGS = '/utf-8'
+    } elseif ($PrevCcFlags -notmatch '(^|\s)/utf-8(\s|$)') {
+        $env:CCFLAGS = "$PrevCcFlags /utf-8"
     }
-}
-if ($NuitkaExit -ne 0) {
-    throw "Nuitka 编译失败（exit $NuitkaExit）"
+    try {
+        python -m nuitka @NuitkaArgs
+        $NuitkaExit = $LASTEXITCODE
+    } finally {
+        if ($null -eq $PrevCcFlags) {
+            Remove-Item Env:CCFLAGS -ErrorAction SilentlyContinue
+        } else {
+            $env:CCFLAGS = $PrevCcFlags
+        }
+    }
+    if ($NuitkaExit -ne 0) {
+        throw "Nuitka 编译失败（exit $NuitkaExit）"
+    }
 }
 
 # ---------- 5. 组装 onedir 发行目录 ----------
 $AppDist = Join-Path $DistDir 'ESubDub'
-if (Test-Path $AppDist) { Remove-Item -Recurse -Force $AppDist }
-# 用 robocopy /MOVE 而非 Move-Item：刚编译出的 exe 常被杀毒软件
-# （Windows Defender 实时扫描等）短暂锁定，目录级 rename 要求内部
-# 零占用句柄，会报"访问被拒绝"；robocopy 逐文件复制并自动重试
-# （/R:5 /W:3 = 每个文件最多重试 5 次、间隔 3 秒），完成后删源目录
-robocopy $MainDist $AppDist /E /MOVE /R:5 /W:3 /NFL /NDL /NJH /NJS /NP
-if ($LASTEXITCODE -ge 8) {
-    throw "main.dist 移动失败（robocopy exit $LASTEXITCODE）——多为杀毒软件锁定新生成的 exe，建议把项目 build 目录加入 Windows Defender 排除项后重跑"
-}
+if ($SkipNuitka) {
+    # 复用上次已组装好的发行目录（中断在第 6 步 vpk / Inno 的续跑场景）。
+    # 做最小完整性校验 + 版本一致性校验，防止拿到半成品或改版本号前的旧 exe
+    if (-not (Test-Path -LiteralPath (Join-Path $AppDist 'ESubDub.exe') -PathType Leaf)) {
+        throw "已指定 -SkipNuitka，但未找到可复用的 onedir 发行目录（$AppDist\ESubDub.exe 不存在）。请先不带 -SkipNuitka 完整构建一次"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $AppDist 'runtime\python\python.exe') -PathType Leaf)) {
+        throw "已指定 -SkipNuitka，但现有 onedir 不完整（$AppDist\runtime\python\python.exe 不存在，可能上次在第 5 步组装中途中断）。请先不带 -SkipNuitka 完整构建一次"
+    }
+    # 版本元数据在 Nuitka 编译时写死进 exe：若编译后改过 APP_VERSION，
+    # 复用旧 exe 会打出「安装包版本新、exe 版本旧」的错位包，必须拦下
+    $ExeFileVersion = ("$((Get-Item -LiteralPath (Join-Path $AppDist 'ESubDub.exe')).VersionInfo.FileVersion)").Trim()
+    $VersionParts = @($Version -split '\.')
+    $ExeVersionParts = @($ExeFileVersion -split '\.')
+    $SameVersion = $true
+    for ($i = 0; $i -lt [Math]::Max($VersionParts.Count, $ExeVersionParts.Count); $i++) {
+        # Nuitka 会把 "0.1.9" 补成 "0.1.9.0"，缺位按 0 对齐再比
+        $a = if ($i -lt $VersionParts.Count) { $VersionParts[$i] } else { '0' }
+        $b = if ($i -lt $ExeVersionParts.Count) { $ExeVersionParts[$i] } else { '0' }
+        if ($a -ne $b) { $SameVersion = $false; break }
+    }
+    if (-not $SameVersion) {
+        throw "复用的 ESubDub.exe 文件版本为 $ExeFileVersion，与当前 APP_VERSION=$Version 不一致（版本号在 Nuitka 编译时写死）。请先不带 -SkipNuitka 完整构建刷新 exe"
+    }
+    Write-Host "== 已按 -SkipNuitka 跳过 onedir 组装，复用现有发行目录：$AppDist（exe 版本 $ExeFileVersion）==" -ForegroundColor Yellow
+} else {
+    if (Test-Path $AppDist) { Remove-Item -Recurse -Force $AppDist }
+    # 用 robocopy /MOVE 而非 Move-Item：刚编译出的 exe 常被杀毒软件
+    # （Windows Defender 实时扫描等）短暂锁定，目录级 rename 要求内部
+    # 零占用句柄，会报"访问被拒绝"；robocopy 逐文件复制并自动重试
+    # （/R:5 /W:3 = 每个文件最多重试 5 次、间隔 3 秒），完成后删源目录
+    robocopy $MainDist $AppDist /E /MOVE /R:5 /W:3 /NFL /NDL /NJH /NJS /NP
+    if ($LASTEXITCODE -ge 8) {
+        throw "main.dist 移动失败（robocopy exit $LASTEXITCODE）——多为杀毒软件锁定新生成的 exe，建议把项目 build 目录加入 Windows Defender 排除项后重跑"
+    }
 
-# 开源声明随包分发（页脚「开源声明」入口在冻结态从安装目录按界面语言
-# 读取 CN/EN 对应文件；许可证义务：Apache-2.0/MIT 等要求分发时随附
-# 声明，PySide6 LGPL 须指明源码获取方式）
-Copy-Item -Force `
-    -Path (Join-Path $ProjectRoot 'THIRD-PARTY-NOTICES-CN.html'), `
-          (Join-Path $ProjectRoot 'THIRD-PARTY-NOTICES-EN.html') `
-    -Destination $AppDist
+    # 开源声明随包分发（页脚「开源声明」入口在冻结态从安装目录按界面语言
+    # 读取 CN/EN 对应文件；许可证义务：Apache-2.0/MIT 等要求分发时随附
+    # 声明，PySide6 LGPL 须指明源码获取方式）
+    Copy-Item -Force `
+        -Path (Join-Path $ProjectRoot 'THIRD-PARTY-NOTICES-CN.html'), `
+              (Join-Path $ProjectRoot 'THIRD-PARTY-NOTICES-EN.html') `
+        -Destination $AppDist
 
-# 用户协议与免责声明随包分发（legal\ 四份 txt：EULA/disclaimer 各中英
-# 一份）。放 onedir 根（与 exe 同目录）而非经 Inno [Files] 落 {app}：
-# 应用实际运行于 {app}\current\，与 exe 同目录便于应用内「免责声明」
-# 入口按 exe 旁路径读取（同「开源声明」的定位逻辑）；且随 Velopack
-# 更新整体替换 current\，协议版本自动跟随应用刷新。文件须保持 UTF-8
-# 带 BOM（运行期读取依赖），修改时勿另存为 ANSI。安装向导许可页不用
-# 这四份 txt——它用 6.4 阶段生成的加粗 RTF（496 条格式条款提示义务）。
-Copy-Item -Force `
-    -Path (Join-Path $ProjectRoot 'legal\EULA-zh.txt'), `
-          (Join-Path $ProjectRoot 'legal\EULA-en.txt'), `
-          (Join-Path $ProjectRoot 'legal\DISCLAIMER-zh.txt'), `
-          (Join-Path $ProjectRoot 'legal\DISCLAIMER-en.txt') `
-    -Destination $AppDist
+    # 用户协议与免责声明随包分发（legal\ 四份 txt：EULA/disclaimer 各中英
+    # 一份）。放 onedir 根（与 exe 同目录）而非经 Inno [Files] 落 {app}：
+    # 应用实际运行于 {app}\current\，与 exe 同目录便于应用内「免责声明」
+    # 入口按 exe 旁路径读取（同「开源声明」的定位逻辑）；且随 Velopack
+    # 更新整体替换 current\，协议版本自动跟随应用刷新。文件须保持 UTF-8
+    # 带 BOM（运行期读取依赖），修改时勿另存为 ANSI。安装向导许可页不用
+    # 这四份 txt——它用 6.4 阶段生成的加粗 RTF（496 条格式条款提示义务）。
+    Copy-Item -Force `
+        -Path (Join-Path $ProjectRoot 'legal\EULA-zh.txt'), `
+              (Join-Path $ProjectRoot 'legal\EULA-en.txt'), `
+              (Join-Path $ProjectRoot 'legal\DISCLAIMER-zh.txt'), `
+              (Join-Path $ProjectRoot 'legal\DISCLAIMER-en.txt') `
+        -Destination $AppDist
 
-# 便携 CPython → 发行目录 runtime\python（env_setup 创建 venv 依赖它）；
-# Copy-Item 不创建中间目录，先显式建 runtime
-New-Item -ItemType Directory -Force -Path (Join-Path $AppDist 'runtime') | Out-Null
-Copy-Item -Recurse -Force `
-    -Path (Join-Path $RuntimeStaging 'python') `
-    -Destination (Join-Path $AppDist 'runtime\python')
+    # 便携 CPython → 发行目录 runtime\python（env_setup 创建 venv 依赖它）；
+    # Copy-Item 不创建中间目录，先显式建 runtime
+    New-Item -ItemType Directory -Force -Path (Join-Path $AppDist 'runtime') | Out-Null
+    Copy-Item -Recurse -Force `
+        -Path (Join-Path $RuntimeStaging 'python') `
+        -Destination (Join-Path $AppDist 'runtime\python')
 
-# ---- 随包 VC++ 运行库（14.52.37025.0）同步 ----
-# 唯一来源 build\vcredist\x64：Nuitka 会从构建环境带入旧版运行库，
-# 这里用随包 14.52 覆盖根目录 5 个文件。
-Copy-Item -Force `
-    -Path ($VcRedistFiles | ForEach-Object { Join-Path $VcRedistDir $_ }) `
-    -Destination $AppDist
+    # ---- 随包 VC++ 运行库（14.52.37025.0）同步 ----
+    # 唯一来源 build\vcredist\x64：Nuitka 会从构建环境带入旧版运行库，
+    # 这里用随包 14.52 覆盖根目录 5 个文件。
+    Copy-Item -Force `
+        -Path ($VcRedistFiles | ForEach-Object { Join-Path $VcRedistDir $_ }) `
+        -Destination $AppDist
 
-# 便携 CPython 自带旧版 msvcp140/vcruntime140，三件套覆盖为 14.52
-# （应用内创建的 .venv-ml / .venv-tts 均基于该便携解释器）
-$RuntimePythonDir = Join-Path $AppDist 'runtime\python'
-$VcPythonFiles = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
-Copy-Item -Force `
-    -Path ($VcPythonFiles | ForEach-Object { Join-Path $VcRedistDir $_ }) `
-    -Destination $RuntimePythonDir
+    # 便携 CPython 自带旧版 msvcp140/vcruntime140，三件套覆盖为 14.52
+    # （应用内创建的 .venv-ml / .venv-tts 均基于该便携解释器）
+    $RuntimePythonDir = Join-Path $AppDist 'runtime\python'
+    $VcPythonFiles = @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+    Copy-Item -Force `
+        -Path ($VcPythonFiles | ForEach-Object { Join-Path $VcRedistDir $_ }) `
+        -Destination $RuntimePythonDir
 
-# shiboken6：Nuitka 会把 PySide6/shiboken6 包内旧 14.44 运行库复制到
-# $AppDist\shiboken6\，与 Shiboken.pyd 同目录会优先于根目录 14.52 加载。
-# 清理这些重复副本，统一由根目录 14.52 提供（已核对 Shiboken.pyd 仅
-# 依赖 shiboken6.abi3.dll / VCRUNTIME140(_1)，PySide6 各模块的
-# MSVCP140(_1/_2) 也从根目录解析；14.52 不再随包 codecvt_ids 且无
-# 二进制导入它，故一并清理而非保留旧版）
-$ShibokenDir = Join-Path $AppDist 'shiboken6'
-if (Test-Path -LiteralPath $ShibokenDir) {
-    Get-ChildItem -LiteralPath $ShibokenDir -File | Where-Object {
-        $_.Name -match '^(msvcp140|vcruntime140|concrt140|vccorlib140|vcomp140|vcamp140)'
-    } | Remove-Item -Force
-}
+    # shiboken6：Nuitka 会把 PySide6/shiboken6 包内旧 14.44 运行库复制到
+    # $AppDist\shiboken6\，与 Shiboken.pyd 同目录会优先于根目录 14.52 加载。
+    # 清理这些重复副本，统一由根目录 14.52 提供（已核对 Shiboken.pyd 仅
+    # 依赖 shiboken6.abi3.dll / VCRUNTIME140(_1)，PySide6 各模块的
+    # MSVCP140(_1/_2) 也从根目录解析；14.52 不再随包 codecvt_ids 且无
+    # 二进制导入它，故一并清理而非保留旧版）
+    $ShibokenDir = Join-Path $AppDist 'shiboken6'
+    if (Test-Path -LiteralPath $ShibokenDir) {
+        Get-ChildItem -LiteralPath $ShibokenDir -File | Where-Object {
+            $_.Name -match '^(msvcp140|vcruntime140|concrt140|vccorlib140|vcomp140|vcamp140)'
+        } | Remove-Item -Force
+    }
 
-# numpy.libs 内以哈希文件名（msvcp140-<hash>.dll）随 numpy 分发的旧
-# 14.40 msvcp140 副本：numpy 扩展按该文件名静态导入、不能删除，改为
-# 覆盖为随包 14.52 内容（导出符号向后兼容，文件名保持不变）
-$NumpyLibsDir = Join-Path $AppDist 'numpy.libs'
-if (Test-Path -LiteralPath $NumpyLibsDir) {
-    Get-ChildItem -LiteralPath $NumpyLibsDir -File -Filter 'msvcp140-*.dll' | ForEach-Object {
-        Copy-Item -Force `
-            -LiteralPath (Join-Path $VcRedistDir 'msvcp140.dll') `
-            -Destination $_.FullName
+    # numpy.libs 内以哈希文件名（msvcp140-<hash>.dll）随 numpy 分发的旧
+    # 14.40 msvcp140 副本：numpy 扩展按该文件名静态导入、不能删除，改为
+    # 覆盖为随包 14.52 内容（导出符号向后兼容，文件名保持不变）
+    $NumpyLibsDir = Join-Path $AppDist 'numpy.libs'
+    if (Test-Path -LiteralPath $NumpyLibsDir) {
+        Get-ChildItem -LiteralPath $NumpyLibsDir -File -Filter 'msvcp140-*.dll' | ForEach-Object {
+            Copy-Item -Force `
+                -LiteralPath (Join-Path $VcRedistDir 'msvcp140.dll') `
+                -Destination $_.FullName
+        }
     }
 }
 
 # 验收审计：发行目录内所有 VC++ 运行库副本必须为随包版本（防止后续
-# 依赖升级再次混入旧版；发现残留直接中止构建）
+# 依赖升级再次混入旧版；发现残留直接中止构建；-SkipNuitka 复用的目录同样过审）
 $VcStale = @(
     Get-ChildItem -LiteralPath $AppDist -Recurse -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match '^(msvcp140|vcruntime140|concrt140|vccorlib140|vcomp140|vcamp140)' } |

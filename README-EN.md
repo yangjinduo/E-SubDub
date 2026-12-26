@@ -64,14 +64,15 @@ Settings:
 - **Manual review, or batch execution without review**:
   - Text review: proofread ASR transcription results;
   - Translation review: edit translations (automatically synced back to the SRT subtitles);
-  - Dubbing review: audition each sentence, edit translations, and re-generate dubbing;
+  - Dubbing review: audition each sentence, edit translations, and re-generate dubbing; batch regeneration provides a "Stop generating" button that immediately aborts the current inference and clears the pending queue (the next regeneration automatically reloads the TTS model), and continuous playback skips sentences being regenerated or with missing audio;
   - Speech review (Text-to-Speech): audition / play continuously, delete sentences, change emotions from the emotion column with instant re-generation;
   - You can also skip all manual review and run batch tasks.
 - **Online LLM translation optimization**: The Translation Review and Dubbing Review dialogs include an "Online LLM prompt optimization" panel. Fill in the media introduction and optimization instructions, copy the introduction, prompt, and current line-by-line translation JSON to the clipboard in one click, and paste it into any online LLM for optimization; then paste the reply back (change notes + JSON, or just the JSON) and click "Apply and refresh" to automatically match and write the revised translations back by ID / timestamp, with per-line undo. In Dubbing Review you can also enable "Auto-regenerate changed lines after applying" to immediately regenerate dubbing for changed lines. Clipboard-only workflow — no API key required.
 - **Task queue with checkpoint resume**: Each task's working directory records stage states in manifest.json; the task list is persisted (restored automatically on restart), the "Continue" button in the main window re-queues interrupted / failed / cancelled tasks in one click, and the "Stop" button aborts the whole queue (without affecting the in-task-window "Stop", which stops only the current task while the queue continues).
+- **Optional task logs**: Settings provides "Save task logs" (off by default; applies only to tasks started afterwards — toggling it does not affect a running task). When enabled, each task creates a dedicated log under the `LOG/` folder in its workspace (`LOG/<date-time>.log`, advancing the timestamp if a name collides within the same second) containing the task-window log, device/environment diagnostics, full tracebacks when falling back to CPU, and stderr diagnostics from inference subprocesses and llama-server. Logs are never cleaned up automatically, and workspace temp cleanup never touches `LOG/`. Task-related module logs are never written to the startup log `startup*.log` whether the option is on or off (when off they are only shown in the task window).
 - **Stage result viewers**: Click a completed stage card in the task window to open its result viewer — segment table audition, per-sentence synthesis results, final packaging preview (original video / dubbed video side-by-side playback + bilingual subtitle panel), etc. — with one-click re-run of that stage.
 - **Bilingual subtitles**: Generates an SRT file with source + target languages; the preview panel shows start/end times beside each subtitle and auto-scrolls with playback progress.
-- **Automatic resource management**: Models are downloaded automatically from ModelScope; the ML inference environment (`.venv-ml` in the installer build), the TTS virtual environment (`.venv-tts`), and the llama.cpp inference service can be set up with one click; CUDA / MPS / CPU inference devices are detected automatically at startup.
+- **Automatic resource management**: Models are downloaded automatically from ModelScope; the ML inference environment (`.venv-ml` in the installer build), the TTS virtual environment (`.venv-tts`), and the llama.cpp inference service can be set up with one click; CUDA / MPS / CPU inference devices are detected automatically at startup. Inference precision is chosen automatically from the actual GPU capability: CUDA compute capability ≥ 8.0 uses bf16, 7.x (e.g., GTX 1660) uses fp16, and other GPUs and CPU / MPS use fp32; TTS automatically falls back to fp32 if loading with fp16 fails for reasons other than out-of-memory.
 
 ## Quick Start
 
@@ -108,11 +109,13 @@ python app/main.py
 After first launch:
 
 1. In **Settings** (top-right of the main window), download the required models (ASR / translation / vocal separation / dubbing);
-2. In the settings window, use the **Runtime Environment** row to set up the TTS virtual environment (.venv-tts) and the LLAMA inference service (llama.cpp) — when running from source, ML inference (vocal separation / speech recognition) reuses the main virtual environment directly; only the installer build automatically sets up a separate ML inference environment (.venv-ml);
+2. In the settings window, use the **Runtime Environment** row to set up the TTS virtual environment (.venv-tts) and the LLAMA inference service (llama.cpp) — when running from source, ML inference (vocal separation / speech recognition) reuses the main virtual environment directly; only the installer build automatically sets up a separate ML inference environment (.venv-ml). When an NVIDIA GPU is detected, the Runtime Environment row advises keeping your graphics driver up to date with CUDA support;
 3. Create tasks with the buttons at the top of the task list:
    - **＋ Dubbing & Subtitles**: import a video, configure source/target languages, and run the full pipeline;
    - **＋ Generate Subtitles**: same as above, but only produces subtitles (no dubbing stages; vocal separation runs by default and can be turned off);
    - **＋ Text-to-Speech**: input TXT text + a reference audio, and synthesize speech with a cloned voice.
+
+> **Upgrading from an older version**: if a TTS environment was already deployed by an older version, click "Deploy all" once in Settings → Runtime Environment after updating to add the IndexTTS precision patch (existing `.venv-tts`, sources, and dependencies are skipped — only `infer_v2_5.py` is patched and the import smoke check is re-run, without reinstalling the environment).
 
 ### Workflow
 
@@ -256,6 +259,7 @@ app/
 │   ├── ai_prompt.py         # Online LLM translation optimization: parse reply JSON + match back to rows by id / timeline
 │   ├── task_store.py        # Task list persistence: atomic writes to tasks.json / restore on launch
 │   ├── task_manager.py      # Task queue: serial scheduling, thread lifecycle, task window management
+│   ├── task_log.py          # Task-log routing: per-task log under workspace LOG/; task loggers never write the startup log
 │   ├── sleep_guard.py       # Sleep guard: keep the system awake during tasks / downloads / environment setup
 │   ├── updater.py           # In-app updates: Velopack + GitHub Releases / mirror / local-directory sources
 │   ├── updater_net.py       # Update transport: requests-based feed / nupkg download (system proxy, timeouts, cancel, verify)
@@ -266,12 +270,12 @@ app/
 │   ├── ref_separate.py      # Reference-audio vocal separation (TTS / change-ref; dual-suffix cache, recognized across languages)
 │   ├── asr.py               # 03 speech recognition (MOSS-Transcribe-Diarize + VAD chunking)
 │   ├── ml_client.py         # ML inference engine: demucs / ASR worker subprocess management
-│   ├── ml_worker.py         # ML subprocess worker (runs in .venv-ml when frozen)
+│   ├── ml_worker.py         # ML subprocess worker (runs in .venv-ml when frozen; selects precision by GPU capability)
 │   ├── translate.py         # 05 translation (including the second Homura duration-correction pass)
 │   ├── subtitle.py          # SRT subtitle generation (internal stage)
 │   ├── voice_pick.py        # 07 reference voice picking & per-sentence slicing
 │   ├── tts.py               # 07 dubbing synthesis (IndexTTS-2.5, separate-venv subprocess)
-│   ├── tts_worker.py        # TTS subprocess worker
+│   ├── tts_worker.py        # TTS subprocess worker (selects bf16 / fp16 / fp32 by GPU capability; fp16 load failure falls back to fp32)
 │   ├── mix.py               # 09 mixing
 │   ├── mux.py               # 10 MKV packaging
 │   ├── llm_engine.py        # llama.cpp llama-server process management (translation inference service)
@@ -279,7 +283,7 @@ app/
 ├── resources/               # Resource management
 │   ├── model.py             # Resource registration (incl. TTS auxiliary models) / status detection / deletion
 │   ├── downloader.py        # Model downloader: direct HTTP to ModelScope / hf-mirror, resumable downloads, multi-level fallback
-│   ├── env_setup.py         # Runtime environment setup (.venv-ml, .venv-tts, llama.cpp download)
+│   ├── env_setup.py         # Runtime environment setup (.venv-ml, .venv-tts, llama.cpp download; IndexTTS source patches incl. precision)
 │   ├── deploy_log.py        # Deployment log: full record of environment setup / model downloads (deploy-DATE.log)
 │   ├── icons/               # UI SVG icons (tinted per theme)
 │   └── logo/                # App LOGO (.ico / .icns / .png)
@@ -301,7 +305,7 @@ app/
     │   └── footer_bar.py    # Footer (compliance notice / feedback email / GitHub / open-source notices)
     └── dialogs/             # Windows and dialogs
         ├── task_dialog.py   # Three task windows (Dubbing & Subtitles / Generate Subtitles / Text-to-Speech)
-        ├── resource_dialog.py # Unified settings dialog (language / theme / runtime environment / resources / updates / sleep)
+        ├── resource_dialog.py # Unified settings dialog (language / theme / runtime environment / resources / updates / task logs / sleep)
         ├── asr_review_dialog.py # Text review (ASR proofreading)
         ├── translation_review_dialog.py # Translation review (with online LLM optimization panel)
         ├── tts_review_dialog.py # Dubbing review (with online LLM optimization panel)
@@ -316,8 +320,10 @@ app/
 **Key design decisions**:
 
 - **Stage-based disk output + manifest checkpoint resume**: Each stage writes to a fixed subfolder with a completion marker; re-running a task on the same file skips completed stages, and manual edits explicitly invalidate downstream stages via the runner.
-- **Task list persistence**: tasks.json is saved atomically in the user config directory (Windows `%LOCALAPPDATA%\ESubDub\`, macOS `~/Library/Application Support/ESubDub/`), shared by the task list and global settings (UI language, theme, sleep prevention, update mirror, voice-clone authorization, etc.); the task list is restored on launch, and tasks that were running / queued in the previous session are marked "interrupted" and await manual continuation. The working-directory manifest.json records stage states (the basis for checkpoint reuse) and is kept separate from the queue snapshot.
+- **Task list persistence**: tasks.json is saved atomically in the user config directory (Windows `%LOCALAPPDATA%\ESubDub\`, macOS `~/Library/Application Support/ESubDub/`), shared by the task list and global settings (UI language, theme, task logging, sleep prevention, update mirror, voice-clone authorization, etc.); the task list is restored on launch, and tasks that were running / queued in the previous session are marked "interrupted" and await manual continuation. The working-directory manifest.json records stage states (the basis for checkpoint reuse) and is kept separate from the queue snapshot.
 - **Isolated inference environments (dual virtual environments)**: The transformers versions required by IndexTTS-2.5 and MOSS-Transcribe-Diarize (4.x / 5.x) are incompatible and cannot share one environment: TTS runs in a dedicated `.venv-tts` subprocess (communicating via `tts_worker`, with torch / numpy shared from the main environment or `.venv-ml` through .pth files); in the installer build the main program has no Python runtime, so ML inference (vocal separation / speech recognition) runs in another `.venv-ml` subprocess (when running from source, the main environment is reused directly). The TTS model is reused across the "generate / review" stages and released once review finishes.
+- **Adaptive inference precision and fallback**: TTS / ASR / demucs workers choose the precision tier from the actual device capability — CUDA compute capability ≥ 8.0 uses bf16, 7.x (e.g., GTX 1660) uses fp16, and other devices plus CPU / MPS use fp32; if TTS fails to load with fp16 for reasons other than out-of-memory, it automatically retries with fp32. The precision patch for IndexTTS `infer_v2_5.py` is applied idempotently by one-click deploy (`tts_runtime_ready` checks the "ESubDub 精度适配" marker and treats a missing marker as not ready, prompting a redeploy to add it).
+- **Per-task log routing**: when "Save task logs" is enabled, a dedicated log is created under `LOG/` in the workspace when a task actually starts; task-related module loggers and task-window logs (including runner progress messages, `log_emitted`, and progress callbacks) are written to that file through `app/core/task_log.py` and are not duplicated to the startup log. Task-related loggers are always blocked from `startup*.log` regardless of the option (when off they are only shown in the UI); global loggers (i18n, updater, deployment log `esubdub.deploy`, etc.) still write only to the startup / deployment logs.
 - **Externalized LLM inference**: Translation is inferred via llama.cpp's llama-server (HTTP); the service process is terminated immediately when a task is cancelled.
 - **Optional online LLM translation optimization**: Translation Review and Dubbing Review include a clipboard-only prompt panel — no API key and no network requests from the app. Reply parsing and write-back live in `app/core/ai_prompt.py` (match priority: id → start/end timestamps → array order fallback); per-line undo is supported, and Dubbing Review can auto-regenerate lines whose translation changed.
 - **In-app updates**: Velopack full / delta updates from GitHub Releases (official / mirror fallback); a custom `requests` transport follows the Windows system proxy, enforces connect / read timeouts and watchdogs, prefers delta packages and falls back to full, and degrades gracefully outside a Velopack install.
