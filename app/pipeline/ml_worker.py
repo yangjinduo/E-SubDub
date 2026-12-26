@@ -32,6 +32,7 @@ app/pipeline/ml_client.py 用 .venv-ml 的 Python 启动（开发态直接用主
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import os
@@ -39,6 +40,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import traceback
 import types
 from pathlib import Path
 
@@ -117,6 +119,65 @@ def _classify(exc: BaseException) -> str:
     return "error"
 
 
+def _select_precision(device: str) -> str:
+    """按设备与 CUDA 算力选择精度：>=8.0 bf16、7.x fp16、CPU/MPS/其他 fp32。
+
+    与 tts_worker.py 同一分档策略：7.x（如 GTX 1660 / Turing）支持 fp16
+    但不支持 bf16；>=8.0（Ampere 及以后）用 bf16；CPU/MPS 保持 fp32。
+    诊断信息写 stderr（父进程泵入任务日志），强制刷新。
+    """
+    parts = [f"设备参数={device}"]
+    precision = "fp32"
+    try:
+        parts.append(f"torch={torch.__version__}")
+        parts.append(f"transformers={transformers.__version__}")
+        if device.startswith("cuda"):
+            available = bool(torch.cuda.is_available())
+            parts.append(f"cuda可用={available}")
+            if available:
+                try:
+                    if ":" in device:
+                        index = int(device.split(":", 1)[1])
+                    else:
+                        index = torch.cuda.current_device()
+                    major, minor = torch.cuda.get_device_capability(index)
+                    parts.append(f"显卡={torch.cuda.get_device_name(index)}")
+                    parts.append(f"算力={major}.{minor}")
+                    if major >= 8:
+                        precision = "bf16"
+                    elif major == 7:
+                        precision = "fp16"
+                except Exception as exc:  # noqa: BLE001 - 探测失败降级 fp32
+                    parts.append(
+                        f"查询 CUDA 能力失败: {type(exc).__name__}: {exc}"
+                    )
+        elif device.startswith("mps"):
+            parts.append("MPS 使用 fp32")
+        else:
+            parts.append("CPU 使用 fp32")
+    except Exception as exc:  # noqa: BLE001 - 探测失败降级 fp32
+        parts.append(f"检测 torch 设备失败: {type(exc).__name__}: {exc}")
+    parts.append(f"选定精度={precision}")
+    print(f"[ml-worker] {'；'.join(parts)}", file=sys.stderr, flush=True)
+    return precision
+
+
+def _autocast_context(device: torch.device, precision: str):
+    """CUDA 上按精度档开启 autocast（模型保持 fp32，算子自动半精度）。
+
+    demucs 的 STFT/Wiener 等复数运算无半精度核，故不直接转换权重 dtype，
+    而是用 autocast 只把卷积/线性层走 bf16/fp16；其余设备/精度为空上下文。
+    """
+    if (
+        precision in ("bf16", "fp16")
+        and device.type == "cuda"
+        and torch.cuda.is_available()
+    ):
+        dtype = torch.bfloat16 if precision == "bf16" else torch.float16
+        return torch.autocast(device_type="cuda", dtype=dtype)
+    return contextlib.nullcontext()
+
+
 # ---------------------------------------------------------------- demucs 分离
 
 MODEL_NAME = "htdemucs"
@@ -166,10 +227,12 @@ def _run_separate(req: dict, send) -> None:
     vocals_path = work_dir / "vocals.wav"
     no_vocals_path = work_dir / "no_vocals.wav"
 
+    device_str = str(req.get("device") or "cpu")
+    precision = _select_precision(device_str)
     _progress(0.02, f"加载人声分离模型 {MODEL_NAME}")
     model_dir = str(req.get("model_dir") or "")
     model = _load_demucs_model(model_dir)
-    target_device = torch.device(str(req.get("device") or "cpu"))
+    target_device = torch.device(device_str)
 
     # 读取音频并适配模型采样率/声道（参考 demucs.api.Separator 写法）
     data, sr = sf.read(audio_path, dtype="float32", always_2d=True)
@@ -196,18 +259,20 @@ def _run_separate(req: dict, send) -> None:
                 f"{length / model.samplerate:.0f} 秒）",
             )
 
-    _progress(0.08, "人声分离推理中")
-    out = apply_model(
-        model,
-        ((wav - mean) / std)[None],
-        device=target_device,
-        shifts=1,
-        split=True,
-        overlap=0.25,
-        callback=_on_chunk,
-        callback_arg={"audio_length": audio_length},
-    )
-    out = out * std + mean
+    _progress(0.08, f"人声分离推理中（{precision}）")
+    with _autocast_context(target_device, precision):
+        out = apply_model(
+            model,
+            ((wav - mean) / std)[None],
+            device=target_device,
+            shifts=1,
+            split=True,
+            overlap=0.25,
+            callback=_on_chunk,
+            callback_arg={"audio_length": audio_length},
+        )
+    # 半精度 autocast 输出统一转回 fp32 再反归一化/写盘（numpy 不支持 half）
+    out = out.float() * std + mean
 
     # two-stems：vocals 单独输出，其余 stem 求和为 no_vocals（CLI 默认）
     sources = dict(zip(model.sources, out[0]))
@@ -311,19 +376,30 @@ _asr = _ASRState()
 
 
 def _asr_load(req: dict, send) -> None:
-    """加载 MOSS-Transcribe-Diarize（bf16 + sdpa + trust_remote_code）。"""
+    """加载 MOSS-Transcribe-Diarize（按硬件选精度 + sdpa + trust_remote_code）。"""
     if _asr.loaded:
         send({"id": req["id"], "ok": True})
         return
     device = str(req.get("device") or "cpu")
     model_dir = str(req["model_dir"])
+    precision = _select_precision(device)
 
     send({"id": req["id"], "event": "progress",
-          "frac": 0.02, "desc": "加载转写模型权重"})
-    # 4.x 用 torch_dtype；5.x 用 dtype（字符串规避 config repr 的序列化 bug）
-    dtype_kwargs = (
-        {"dtype": "bfloat16"} if _TF_MAJOR >= 5 else {"torch_dtype": torch.bfloat16}
-    )
+          "frac": 0.02, "desc": f"加载转写模型权重（{device} / {precision}）"})
+    # 4.x 用 torch_dtype；5.x 用 dtype（字符串规避 config repr 的序列化 bug）；
+    # 精度按 worker 选定的 bf16/fp16 传入，fp32 时不传（加载默认 fp32）
+    if precision == "bf16":
+        dtype_kwargs = (
+            {"dtype": "bfloat16"} if _TF_MAJOR >= 5
+            else {"torch_dtype": torch.bfloat16}
+        )
+    elif precision == "fp16":
+        dtype_kwargs = (
+            {"dtype": "float16"} if _TF_MAJOR >= 5
+            else {"torch_dtype": torch.float16}
+        )
+    else:
+        dtype_kwargs = {}
     _asr.model = AutoModelForCausalLM.from_pretrained(
         model_dir,
         trust_remote_code=True,
@@ -682,6 +758,8 @@ def main() -> int:
         except SystemExit:
             raise
         except BaseException as exc:  # noqa: BLE001 - 原样上报父进程
+            # worker stderr 全量进父进程/任务日志：先输出完整 traceback 再发摘要
+            print(traceback.format_exc(), file=sys.stderr, flush=True)
             send({
                 "id": req.get("id"), "ok": False,
                 "error": f"{type(exc).__name__}: {exc}",

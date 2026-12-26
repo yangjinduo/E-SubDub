@@ -21,6 +21,7 @@ Demucs 分离去除参考音频中的背景音/环境杂音，仅保留人声供
 
 from __future__ import annotations
 
+import logging
 import shutil
 import tempfile
 from pathlib import Path
@@ -28,6 +29,8 @@ from typing import Callable, Optional, Sequence
 
 from app.core.i18n import get_language, tr
 from app.pipeline.base import ProgressCallback
+
+logger = logging.getLogger(__name__)
 
 # 纯人声缓存文件后缀（中文 / 英文；固定集合，生成取当前界面语言）
 PURE_VOICE_SUFFIX_ZH = "●纯人声"
@@ -106,9 +109,9 @@ def separate_reference_audio(
     """把参考音频分离为纯人声，返回实际使用的音频路径。
 
     缓存命中直接复用；未命中时分离（非 CPU 设备失败换 CPU 重试一次，
-    cancel_exceptions 中列出的取消类异常除外）并把 vocals 写入源同目录
-    缓存（不可写时落 fallback_dir）。分离本身失败由调用方处理（文本
-    转语音任务按"警告后用原始参考继续"收场）。
+    cancel_exceptions 中列出的取消类异常与内存/显存不足除外）并把
+    vocals 写入源同目录缓存（不可写时落 fallback_dir）。分离本身失败由
+    调用方处理（文本转语音任务按"警告后用原始参考继续"收场）。
     """
     cache = find_pure_voice_cache(src)
     if cache is not None:
@@ -116,6 +119,7 @@ def separate_reference_audio(
             log(tr("tts_runner.ref_cache_hit", name=cache.name))
         return cache
 
+    from app.pipeline.ml_client import MLLoadMemoryError
     from app.pipeline.separate import separate_vocals
 
     with tempfile.TemporaryDirectory(prefix="ref_sep_") as tmp:
@@ -131,8 +135,15 @@ def separate_reference_audio(
         try:
             vocals = _run(device)
         except BaseException as exc:
-            if device == "cpu" or isinstance(exc, tuple(cancel_exceptions)):
+            # 内存/显存不足换 CPU 重试只会更糟；取消类异常同样直接上抛
+            if device == "cpu" or isinstance(
+                exc, (MLLoadMemoryError,) + tuple(cancel_exceptions)
+            ):
                 raise
+            logger.warning(
+                "参考音频分离失败（device=%s），回退 CPU 重试",
+                device, exc_info=True,
+            )
             if log is not None:
                 log(tr("tts_runner.ref_separate_device_fallback",
                        device=device, error=str(exc)))

@@ -156,6 +156,11 @@ def tts_runtime_ready() -> tuple[bool, str]:
         return False, "无法读取 IndexTTS 源码 infer_v2_5.py（需重新部署）"
     if "ESubDub 部署适配" not in infer_src:
         return False, "IndexTTS 源码未打部署补丁（重新部署可补齐）"
+    # 精度分档补丁（IndexTTS2 支持 use_fp16 / 按显卡能力选 dtype）：
+    # 旧部署缺该标记会在 7.x 显卡（如 GTX 1660）上无 bf16 可用，判未就绪
+    # 触发重新部署补齐（env_setup._patch_indextts_precision）
+    if "ESubDub 精度适配" not in infer_src:
+        return False, "IndexTTS 源码未打精度适配补丁（重新部署可补齐）"
     # model_download.py 的加载期兜底补丁：首次加载缺辅助模型时上游会
     # 现场联网下载，国内网络首选 modelscope——未打补丁的旧部署在此
     # ModuleNotFoundError（实测 2026-10-19 独显机），同样判未就绪触发
@@ -245,6 +250,7 @@ class TTSEngine:
         self._stdout_queue: queue.Queue = queue.Queue()
         self._stderr_lines: deque = deque()
         self._stderr_tail: deque = deque(maxlen=30)  # 报错时取末尾若干行
+        self._stderr_thread: threading.Thread | None = None
         self._next_id = 1
         # 最近单句合成的 (目标时长, 墙钟耗时)：供后续合成按历史耗时
         # 插值单句进度百分比（复核窗口即时重生成时显示）
@@ -294,8 +300,6 @@ class TTSEngine:
             "--model-dir", str(model_dir),
             "--device", device,
         ]
-        if device.startswith("cuda"):
-            cmd.append("--bf16")
 
         report_progress(progress, 0.05, f"启动 TTS 推理子进程（{device}）")
         # 净化环境：冻结态把随包 DLL 目录从 PATH 剔除，避免 worker 的
@@ -332,9 +336,11 @@ class TTSEngine:
         threading.Thread(
             target=self._drain_stdout, args=(proc, out_queue), daemon=True,
         ).start()
-        threading.Thread(
+        # 保存 stderr 泵线程：unload/cancel 关流前先 join 并泵出残留日志
+        self._stderr_thread = threading.Thread(
             target=self._drain_stderr, args=(proc,), daemon=True,
-        ).start()
+        )
+        self._stderr_thread.start()
 
         report_progress(
             progress, 0.1,
@@ -379,6 +385,7 @@ class TTSEngine:
                     proc.kill()
                     proc.wait(timeout=5)
         finally:
+            self._drain_stderr_before_close()
             self._close_streams(proc)
 
     @staticmethod
@@ -409,6 +416,7 @@ class TTSEngine:
         except (OSError, subprocess.TimeoutExpired):
             pass
         finally:
+            self._drain_stderr_before_close()
             self._close_streams(proc)
 
     def _set_cancel_requested(self, value: bool) -> None:
@@ -648,13 +656,13 @@ class TTSEngine:
             proc = self._proc
             if proc is not None and proc.poll() is not None:
                 raise RuntimeError(
-                    f"TTS 子进程意外退出（code={proc.poll()}）：{self._stderr_text()}"
+                    f"TTS 子进程意外退出（code={proc.poll()}）：{self._stderr_for_error()}"
                 )
             return None
         if line == "":
             if self._should_cancel(cancel_event):
                 raise TTSSynthesisCancelled("TTS 合成已停止")
-            raise RuntimeError(f"TTS 子进程已退出：{self._stderr_text()}")
+            raise RuntimeError(f"TTS 子进程已退出：{self._stderr_for_error()}")
         try:
             return json.loads(line)
         except json.JSONDecodeError:
@@ -685,7 +693,41 @@ class TTSEngine:
             else:
                 logger.info("[tts-worker] %s", line)
 
+    def _absorb_stderr(self) -> None:
+        """把 stderr 缓冲中尚未泵出的行记入日志并吸收进报错摘要尾部。
+
+        逐行写 logger 保证 worker stderr 全文进入任务日志（报错摘要只取
+        末尾 8 行）；已由 _pump_stderr_logs 泵出的行不会留在缓冲里。
+        """
+        while True:
+            try:
+                line = self._stderr_lines.popleft()
+            except IndexError:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            logger.info("[tts-worker] %s", line)
+            self._stderr_tail.append(line)
+
+    def _stderr_for_error(self) -> str:
+        """报错前吸收残留 stderr：等待泵线程收尾（有限时）再取摘要。"""
+        thread = self._stderr_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+        self._absorb_stderr()
+        return self._stderr_text()
+
+    def _drain_stderr_before_close(self) -> None:
+        """关流前等待 stderr 泵线程结束并泵出全部残留行（写入日志）。"""
+        thread = self._stderr_thread
+        self._stderr_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        self._pump_stderr_logs(None)
+
     def _stderr_text(self) -> str:
         """报错用的 stderr 末尾若干行（截断到单行 200 字符）。"""
+        self._absorb_stderr()
         lines = [ln[:200] for ln in self._stderr_tail]
         return " | ".join(lines[-8:]) or "（无输出）"

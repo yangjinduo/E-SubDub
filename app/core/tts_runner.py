@@ -470,6 +470,11 @@ class TtsRunner(QThread):
         except _TtsCancelled:
             raise
         except Exception as exc:  # noqa: BLE001 - 增强步骤失败不终止任务
+            # 完整 traceback 入任务日志，界面/摘要仍只提示一行并回退原参考
+            logger.warning(
+                "参考音频人声分离失败，回退原始参考继续",
+                exc_info=True,
+            )
             self._log(tr("tts_runner.ref_separate_failed", error=str(exc)))
             effective = src
         normalize_ref_audio(effective, self._ws.tts_ref_audio)
@@ -573,6 +578,10 @@ class TtsRunner(QThread):
                     exc, (TTSLoadMemoryError, _TtsCancelled)
                 ):
                     raise
+                logger.warning(
+                    "TTS 逐句合成失败（device=%s），回退 CPU 重试",
+                    cfg.device, exc_info=True,
+                )
                 self._log(tr("runner.device_fallback",
                              stage=tr("step.tts_synth"), error=exc))
                 engine.unload()
@@ -700,7 +709,11 @@ class TtsRunner(QThread):
         标记被重置后重入：合成结果未变时保留上次的删除标记。删除句的
         WAV 保留（可恢复），仅不进入成品。结果存 03_语音复核/reviewed.json。
         """
-        from app.pipeline.tts import TTSEngine, tts_runtime_ready
+        from app.pipeline.tts import (
+            TTSEngine,
+            TTSLoadMemoryError,
+            tts_runtime_ready,
+        )
 
         cfg = self._cfg
         prev_deleted = self._load_prev_deletions(sentences, entries)
@@ -729,8 +742,15 @@ class TtsRunner(QThread):
                     engine.load(cfg.tts_model_dir, device=cfg.device,
                                 progress=self._log_progress())
                 except Exception as exc:
-                    if cfg.device == "cpu" or isinstance(exc, _TtsCancelled):
+                    # 内存/显存不足与用户取消不换 CPU 重试（直接上抛）
+                    if cfg.device == "cpu" or isinstance(
+                        exc, (TTSLoadMemoryError, _TtsCancelled)
+                    ):
                         raise
+                    logger.warning(
+                        "语音复核预加载失败（device=%s），回退 CPU 重试",
+                        cfg.device, exc_info=True,
+                    )
                     self._log(tr("runner.device_fallback",
                                  stage=tr("step.tts_synth"), error=exc))
                     engine.load(cfg.tts_model_dir, device="cpu",

@@ -153,6 +153,9 @@ class TaskWindowBase(QDialog):
         # 批量模式下本窗口创建的全部任务 id（按入列顺序；窗口随完成
         # 情况自动切换到下一个未终结的批量任务）
         self._batch_ids: list[str] = []
+        # 尚未落到任务日志的面板日志（任务尚未绑定/启动/会话未开启时暂存，
+        # 绑定或任务真正启动后按 task_id 补写；见 _on_panel_log）
+        self._pending_logs: list[str] = []
         self._build_ui()
 
         # 队列事件（按 task_id 过滤）
@@ -273,6 +276,7 @@ class TaskWindowBase(QDialog):
 
         self._panel = PipelinePanel(self._steps)
         self._panel.stage_clicked.connect(self._on_stage_clicked)
+        self._panel.set_log_sink(self._on_panel_log)
 
         self._start_button = QPushButton(tr("main.start"))
         self._start_button.setObjectName("primaryButton")
@@ -297,12 +301,45 @@ class TaskWindowBase(QDialog):
         item = self._manager.get_task(task_id)
         if item is None:
             return
+        if self._task_id != task_id:
+            # 切换绑定：此前未落盘的日志归属旧上下文，不写入新任务日志
+            self._pending_logs.clear()
         self._task_id = task_id
         self._manager.register_window(task_id, self)
         self.setWindowTitle(item.display_name)
         self._apply_config(item.config)
         self._restore_pipeline(item)
         self._sync_controls()
+
+    # ------------------------------------------------------------------ 任务日志
+
+    def _on_panel_log(self, message: str) -> None:
+        """面板日志旁路：写入当前任务日志；会话未开启时先暂存待补写。
+
+        runner 转发的日志已由 TaskManager 提前落盘，走 _on_task_log 时
+        notify_sink=False 不会进入本方法，避免重复写入。
+        """
+        from app.core import task_log
+
+        if self._task_id is not None and task_log.append_window_log(
+            self._task_id, message,
+        ):
+            return
+        self._pending_logs.append(message)
+        if len(self._pending_logs) > 300:
+            del self._pending_logs[:-300]
+
+    def _flush_pending_logs(self) -> None:
+        """把暂存日志补写进当前已开启的任务日志会话。"""
+        if not self._pending_logs or self._task_id is None:
+            return
+        from app.core import task_log
+
+        remaining: list[str] = []
+        for message in self._pending_logs:
+            if not task_log.append_window_log(self._task_id, message):
+                remaining.append(message)
+        self._pending_logs = remaining
 
     def _restore_pipeline(self, item: TaskItem) -> None:
         """按 manifest 与任务状态恢复流程步骤显示。"""
@@ -367,6 +404,8 @@ class TaskWindowBase(QDialog):
             self.setWindowTitle(target.display_name)
         else:
             self._batch_ids = [item.id]
+        # 校验/启动日志此前已暂存：任务会话现已开启，补写进本次任务日志
+        self._flush_pending_logs()
         # 批量（多文件）：导入区其余文件按相同设置入列主窗口任务队列；
         # 导入区与流程进度区仅跟踪本窗口当前任务
         if len(configs) > 1:
@@ -399,6 +438,8 @@ class TaskWindowBase(QDialog):
         self._manager.register_window(item.id, self)
         self.setWindowTitle(item.display_name)
         self._batch_ids = [item.id]
+        # 校验/启动日志此前已暂存：任务会话现已开启，补写进本次任务日志
+        self._flush_pending_logs()
 
         # 批量（多文件）：其余文件按相同设置入列主窗口任务队列；
         # 导入区与流程进度区仅显示当前执行的文件
@@ -431,6 +472,9 @@ class TaskWindowBase(QDialog):
         item = self._current_item()
         if item is None:
             return
+        if item.state == TaskState.RUNNING:
+            # 排队任务/重启任务真正开始：会话已开启，补写启动前暂存的日志
+            self._flush_pending_logs()
         if item.state == TaskState.FAILED:
             self._panel.log(tr("main.log.failed", error=item.last_error))
         elif item.state == TaskState.CANCELLED:
@@ -452,7 +496,8 @@ class TaskWindowBase(QDialog):
 
     def _on_task_log(self, task_id: str, message: str) -> None:
         if task_id == self._task_id:
-            self._panel.log(message)
+            # 该消息已由 TaskManager 写入任务日志，仅回显到界面
+            self._panel.log(message, notify_sink=False)
 
     def _on_task_finished_ok(self, task_id: str, result) -> None:
         if task_id != self._task_id:

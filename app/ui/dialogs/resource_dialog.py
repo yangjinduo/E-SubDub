@@ -191,6 +191,19 @@ class SettingsDialog(QDialog):
         self._mirror_check.toggled.connect(self._on_mirror_toggled)
         toggles_row.addWidget(self._mirror_check)
         toggles_row.addStretch(1)
+        # 保存任务日志：勾选后每个实际开始的任务在工作夹根 LOG/ 新建日志
+        # （默认关闭；TaskManager._start 启动时读取该设置并固定到该次运行）
+        self._persist_task_log_check = QCheckBox(tr("settings.persist_task_log"))
+        self._persist_task_log_check.setToolTip(
+            tr("settings.persist_task_log_tooltip")
+        )
+        self._persist_task_log_check.setChecked(
+            bool(get_setting("persist_task_log", False))
+        )
+        self._persist_task_log_check.toggled.connect(
+            self._on_persist_task_log_toggled
+        )
+        toggles_row.addWidget(self._persist_task_log_check)
         # 防休眠：任务 / 下载运行期间防止系统休眠中断长任务（行尾右对齐）
         self._sleep_check = QCheckBox(tr("settings.prevent_sleep"))
         self._sleep_check.setToolTip(tr("settings.prevent_sleep_tooltip"))
@@ -613,6 +626,10 @@ class SettingsDialog(QDialog):
         self.setWindowTitle(tr("common.settings"))
         self._resources_title.setText(tr("settings.resources"))
         self._deploy_all_button.setText(tr("settings.deploy_all"))
+        self._persist_task_log_check.setText(tr("settings.persist_task_log"))
+        self._persist_task_log_check.setToolTip(
+            tr("settings.persist_task_log_tooltip")
+        )
         self._sleep_check.setText(tr("settings.prevent_sleep"))
         self._sleep_check.setToolTip(tr("settings.prevent_sleep_tooltip"))
         self._mirror_check.setText(tr("settings.update_mirror"))
@@ -621,7 +638,15 @@ class SettingsDialog(QDialog):
             self._check_update_button.setText(tr("updater.check_button"))
         self._rebuild_resource_rows()
 
-    # ------------------------------------------------------------------ 防休眠
+    # ------------------------------------------------------------------ 任务日志 / 防休眠
+
+    def _on_persist_task_log_toggled(self, checked: bool) -> None:
+        """切换「保存任务日志」：持久化设置，仅对之后开始的任务生效。
+
+        TaskManager._start 在任务实际开始时读取并固定该开关，运行中切换
+        不影响正在执行的任务。
+        """
+        set_setting("persist_task_log", bool(checked))
 
     def _on_sleep_toggled(self, checked: bool) -> None:
         """切换「任务 / 下载运行时禁止系统休眠」：立即生效并持久化。

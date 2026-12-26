@@ -4,10 +4,16 @@
 IndexTTS-2.5 官方依赖 transformers 4.52，与主环境（ASR 所需 5.x）冲突，
 故由 app/pipeline/tts.py 的 TTSEngine 用 .venv-tts 的 Python 启动本脚本。
 
+精度分档（worker 按实际 GPU 能力决定，结果写入 stderr 进任务日志）：
+- CUDA 算力 >= 8.0（Ampere 及以后）：bf16；
+- CUDA 7.x（如 GTX 1660 / Turing，支持 fp16、不支持 bf16）：fp16；
+  fp16 加载或合成失败且非显存不足时自动回退 fp32 重新加载并重试；
+- CPU / MPS / 其他：fp32。
+
 协议（JSON Lines，一行一条）：
 - 通道：stdin 收请求，原 stdout 回响应；第三方库的全部 stdout 输出在启动
   时重定向到 stderr（父进程读取后转发到界面日志），协议通道保持纯净；
-- 启动参数：--model-dir <目录> --device <cuda|cpu> [--bf16]；
+- 启动参数：--model-dir <目录> --device <cuda|cpu>（精度由 worker 自选）；
 - 加载完成：{"event": "ready"}；加载失败：{"event": "fatal", "error": ...,
   "kind": "memory" | "error"}（kind=memory 时父进程不再尝试 CPU 重试）；
 - 请求：{"id": int, "text": str, "ref": str, "out": str, "lang": str,
@@ -33,9 +39,11 @@ IndexTTS-2.5 官方依赖 transformers 4.52，与主环境（ASR 所需 5.x）�
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import sys
+import traceback
 from pathlib import Path
 
 # 项目根（app/pipeline/tts_worker.py → 上两级）；third_party 官方仓库。
@@ -81,11 +89,126 @@ def _classify(exc: BaseException) -> str:
     return "error"
 
 
+def _diag(text: str) -> None:
+    """诊断信息直接写 stderr（父进程泵入任务日志），强制刷新。"""
+    print(f"[tts-worker] {text}", file=sys.stderr, flush=True)
+
+
+def _select_precision(device: str) -> str:
+    """按设备与 CUDA 算力选择精度：>=8.0 bf16、7.x fp16、其余 fp32。"""
+    parts = [f"设备参数={device}"]
+    precision = "fp32"
+    try:
+        import torch
+
+        parts.append(f"torch={torch.__version__}")
+        if device.startswith("cuda"):
+            available = bool(torch.cuda.is_available())
+            parts.append(f"cuda可用={available}")
+            if available:
+                try:
+                    if ":" in device:
+                        index = int(device.split(":", 1)[1])
+                    else:
+                        index = torch.cuda.current_device()
+                    major, minor = torch.cuda.get_device_capability(index)
+                    name = torch.cuda.get_device_name(index)
+                    parts.append(f"显卡={name}")
+                    parts.append(f"算力={major}.{minor}")
+                    if major >= 8:
+                        precision = "bf16"
+                    elif major == 7:
+                        precision = "fp16"
+                except Exception as exc:  # noqa: BLE001 - 探测失败降级 fp32
+                    parts.append(f"查询 CUDA 能力失败: {type(exc).__name__}: {exc}")
+        elif device.startswith("mps"):
+            parts.append("MPS 使用 fp32")
+        else:
+            parts.append("CPU 使用 fp32")
+    except Exception as exc:  # noqa: BLE001 - 探测失败降级 fp32
+        parts.append(f"检测 torch 设备失败: {type(exc).__name__}: {exc}")
+    parts.append(f"选定精度={precision}")
+    _diag("；".join(parts))
+    return precision
+
+
+def _create_tts(model_dir: str, device: str, precision: str):
+    """按指定精度构造 IndexTTS2（fp32 = use_bf16/use_fp16 均 False）。"""
+    from indextts.infer_v2_5 import IndexTTS2
+
+    return IndexTTS2(
+        cfg_path=str(Path(model_dir) / "config.yaml"),
+        model_dir=model_dir,
+        use_bf16=(precision == "bf16"),
+        use_fp16=(precision == "fp16"),
+        device=device,
+    )
+
+
+def _load_with_fallback(model_dir: str, device: str, precision: str):
+    """加载模型；fp16 加载失败且非显存不足时回退 fp32 重试一次。
+
+    返回 (tts, 实际精度)。异常向上抛给调用方（traceback 已打印到 stderr）。
+    """
+    try:
+        return _create_tts(model_dir, device, precision), precision
+    except SystemExit:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - 加载失败先记录再判断回退
+        print(traceback.format_exc(), file=sys.stderr, flush=True)
+        if precision != "fp16" or _classify(exc) == "memory":
+            raise
+        _diag(
+            f"fp16 加载失败（{type(exc).__name__}: {exc}），"
+            "非显存不足，自动回退 fp32 重新加载"
+        )
+        try:
+            return _create_tts(model_dir, device, "fp32"), "fp32"
+        except SystemExit:
+            raise
+        except BaseException:  # noqa: BLE001 - 回退也失败：记录 traceback 后上抛
+            print(traceback.format_exc(), file=sys.stderr, flush=True)
+            raise
+
+
+def _release_model(tts, device: str) -> None:
+    """释放旧模型引用并清 CUDA 缓存（fp16 -> fp32 回退重载前调用）。"""
+    del tts
+    gc.collect()
+    try:
+        import torch
+
+        if device.startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001 - 清缓存失败不影响后续重载
+        pass
+
+
+def _infer_request(tts, req: dict) -> float:
+    """执行一次合成请求并返回落盘 WAV 时长（秒）。"""
+    import soundfile as sf
+
+    infer_kwargs = {
+        "duration_factor": float(req.get("duration_factor") or 1.0),
+    }
+    emo_vector = req.get("emo_vector")
+    if isinstance(emo_vector, (list, tuple)) and len(emo_vector) == 8:
+        infer_kwargs["emo_vector"] = [float(v) for v in emo_vector]
+    tts.infer(
+        spk_audio_prompt=req["ref"],
+        text=req["text"],
+        lang=req.get("lang") or "zh",
+        output_path=req["out"],
+        **infer_kwargs,
+    )
+    info = sf.info(req["out"])
+    return float(info.frames) / float(info.samplerate)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="IndexTTS-2.5 TTS worker")
     parser.add_argument("--model-dir", required=True, help="IndexTTS-2.5 模型目录")
     parser.add_argument("--device", required=True, help="cuda / cuda:0 / cpu")
-    parser.add_argument("--bf16", action="store_true", help="cuda 下启用 bf16")
     args = parser.parse_args()
 
     proto_fd = _redirect_stdout_to_stderr()
@@ -98,19 +221,14 @@ def main() -> int:
         except (BrokenPipeError, OSError):
             raise SystemExit(2)  # 父进程已退出
 
-    # ---- 加载模型（一次）----
+    # ---- 选择精度并加载模型（一次）----
+    precision = _select_precision(args.device)
     try:
-        from indextts.infer_v2_5 import IndexTTS2
-
-        tts = IndexTTS2(
-            cfg_path=str(Path(args.model_dir) / "config.yaml"),
-            model_dir=str(args.model_dir),
-            use_bf16=args.bf16,
-            device=args.device,
-        )
+        tts, precision = _load_with_fallback(args.model_dir, args.device, precision)
     except SystemExit:
         raise
     except BaseException as exc:  # noqa: BLE001 - 加载失败原样上报父进程
+        # traceback 已在 _load_with_fallback 中打印到 stderr；协议只发摘要
         send({
             "event": "fatal",
             "error": f"{type(exc).__name__}: {exc}",
@@ -136,8 +254,6 @@ def main() -> int:
     tts.gr_progress = _progress
 
     # ---- 请求循环 ----
-    import soundfile as sf
-
     for line in iter(stdin.readline, ""):
         line = line.strip()
         if not line:
@@ -151,25 +267,43 @@ def main() -> int:
         rid = req.get("id")
         _current["rid"] = rid  # gr_progress 锚点归入当前请求
         try:
-            infer_kwargs = {
-                "duration_factor": float(req.get("duration_factor") or 1.0),
-            }
-            emo_vector = req.get("emo_vector")
-            if isinstance(emo_vector, (list, tuple)) and len(emo_vector) == 8:
-                infer_kwargs["emo_vector"] = [float(v) for v in emo_vector]
-            tts.infer(
-                spk_audio_prompt=req["ref"],
-                text=req["text"],
-                lang=req.get("lang") or "zh",
-                output_path=req["out"],
-                **infer_kwargs,
-            )
-            info = sf.info(req["out"])
-            send({
-                "id": rid, "ok": True,
-                "duration": float(info.frames) / float(info.samplerate),
-            })
+            try:
+                duration = _infer_request(tts, req)
+            except SystemExit:
+                raise
+            except BaseException as exc:  # noqa: BLE001 - 单句失败先判是否精度回退
+                if precision != "fp16" or _classify(exc) == "memory":
+                    raise
+                print(traceback.format_exc(), file=sys.stderr, flush=True)
+                # 7.x 显卡：fp16 运行期算子不支持等非显存不足错误 → 回退 fp32
+                # 重新加载模型并重试本句一次（后续请求保持 fp32 精度）
+                _diag(
+                    f"fp16 合成失败（{type(exc).__name__}: {exc}），"
+                    "非显存不足，回退 fp32 重新加载并重试本句"
+                )
+                old_tts, tts = tts, None
+                _release_model(old_tts, args.device)
+                try:
+                    tts, precision = _load_with_fallback(
+                        args.model_dir, args.device, "fp32",
+                    )
+                    tts.gr_progress = _progress
+                    duration = _infer_request(tts, req)
+                except SystemExit:
+                    raise
+                except BaseException as retry_exc:  # noqa: BLE001
+                    print(traceback.format_exc(), file=sys.stderr, flush=True)
+                    send({
+                        "id": rid, "ok": False,
+                        "error": f"{type(retry_exc).__name__}: {retry_exc}",
+                        "kind": _classify(retry_exc),
+                    })
+                    continue
+            send({"id": rid, "ok": True, "duration": duration})
+        except SystemExit:
+            raise
         except BaseException as exc:  # noqa: BLE001 - 单句失败不终止 worker
+            print(traceback.format_exc(), file=sys.stderr, flush=True)
             send({
                 "id": rid, "ok": False,
                 "error": f"{type(exc).__name__}: {exc}",

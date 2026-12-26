@@ -143,6 +143,7 @@ class MLEngine:
         self._stdout_queue: queue.Queue = queue.Queue()
         self._stderr_lines: deque = deque()
         self._stderr_tail: deque = deque(maxlen=30)
+        self._stderr_thread: threading.Thread | None = None
         self._next_id = 1
         self._last_progress: tuple[float, str] | None = None
 
@@ -183,7 +184,9 @@ class MLEngine:
         self._stdout_queue = queue.Queue()
         self._stderr_lines.clear()
         threading.Thread(target=self._drain_stdout, daemon=True).start()
-        threading.Thread(target=self._drain_stderr, daemon=True).start()
+        # 保存 stderr 泵线程：shutdown 关流前先 join 并泵出残留日志
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_thread.start()
 
         # 等待 ready（worker 启动即回，无重负载；异常时随异常消息快速失败）
         while True:
@@ -211,6 +214,7 @@ class MLEngine:
                     proc.kill()
                     proc.wait(timeout=5)
         finally:
+            self._drain_stderr_before_close()
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 try:
                     if stream is not None:
@@ -359,11 +363,11 @@ class MLEngine:
             proc = self._proc
             if proc is not None and proc.poll() is not None:
                 raise RuntimeError(
-                    f"ML 子进程意外退出（code={proc.poll()}）：{self._stderr_text()}"
+                    f"ML 子进程意外退出（code={proc.poll()}）：{self._stderr_for_error()}"
                 )
             return None
         if line == "":
-            raise RuntimeError(f"ML 子进程已退出：{self._stderr_text()}")
+            raise RuntimeError(f"ML 子进程已退出：{self._stderr_for_error()}")
         try:
             return json.loads(line)
         except json.JSONDecodeError:
@@ -390,7 +394,41 @@ class MLEngine:
             else:
                 logger.info("[ml-worker] %s", line)
 
+    def _absorb_stderr(self) -> None:
+        """把 stderr 缓冲中尚未泵出的行记入日志并吸收进报错摘要尾部。
+
+        逐行写 logger 保证 worker stderr 全文进入任务日志（报错摘要只取
+        末尾 8 行）；已由 _pump_stderr_logs 泵出的行不会留在缓冲里。
+        """
+        while True:
+            try:
+                line = self._stderr_lines.popleft()
+            except IndexError:
+                break
+            line = line.strip()
+            if not line:
+                continue
+            logger.info("[ml-worker] %s", line)
+            self._stderr_tail.append(line)
+
+    def _stderr_for_error(self) -> str:
+        """报错前吸收残留 stderr：等待泵线程收尾（有限时）再取摘要。"""
+        thread = self._stderr_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+        self._absorb_stderr()
+        return self._stderr_text()
+
+    def _drain_stderr_before_close(self) -> None:
+        """关流前等待 stderr 泵线程结束并泵出全部残留行（写入日志）。"""
+        thread = self._stderr_thread
+        self._stderr_thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        self._pump_stderr_logs(None)
+
     def _stderr_text(self) -> str:
         """报错用的 stderr 末尾若干行（截断到单行 200 字符）。"""
+        self._absorb_stderr()
         lines = [ln[:200] for ln in self._stderr_tail]
         return " | ".join(lines[-8:]) or "（无输出）"

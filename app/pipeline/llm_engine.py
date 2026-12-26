@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import subprocess
@@ -15,6 +16,8 @@ import requests
 
 from app.core.config import AppConfig
 from app.pipeline.base import ProgressCallback, report_progress
+
+logger = logging.getLogger(__name__)
 
 # Windows 下隐藏控制台窗口
 _CREATION_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -171,8 +174,17 @@ class LlamaServerManager:
             port = _free_port()
         self._port = port
 
-        use_gpu = device == "cuda" and has_cuda_backend(self._exe)
-        if use_gpu and not cuda_backend_loadable(self._exe):
+        # 后端探测决策入任务日志（llama-server 不响应 /health 前的设备诊断）
+        has_backend = has_cuda_backend(self._exe)
+        backend_loadable = cuda_backend_loadable(self._exe) if has_backend else False
+        use_gpu = device == "cuda" and has_backend
+        logger.info(
+            "llama-server 配置: exe=%s model=%s device=%s has_cuda_backend=%s "
+            "cuda_backend_loadable=%s threads=%s port=%s",
+            self._exe, model_path, device, has_backend, backend_loadable,
+            threads, port,
+        )
+        if use_gpu and not backend_loadable:
             use_gpu = False
             report_progress(
                 progress, 0.0,
@@ -185,16 +197,28 @@ class LlamaServerManager:
                 "llama-server 启用 GPU 加速（-ngl 999）" if use_gpu
                 else "llama-server 为 CPU 构建（缺少 ggml-cuda.dll），校对/翻译仅用 CPU",
             )
+        logger.info(
+            "llama-server 设备决策: use_gpu=%s（device=%s, has_backend=%s, "
+            "backend_loadable=%s）",
+            use_gpu, device, has_backend, backend_loadable,
+        )
         cmd_cpu = _build_server_cmd(self._exe, model_path, port, threads, use_gpu=False)
         cmd_gpu = _build_server_cmd(self._exe, model_path, port, threads, use_gpu=True)
+        cmd = cmd_gpu if use_gpu else cmd_cpu
+        logger.info("llama-server 启动命令: %s", subprocess.list2cmdline(cmd))
         try:
-            self._launch(cmd_gpu if use_gpu else cmd_cpu, progress)
+            self._launch(cmd, progress)
         except RuntimeError as exc:
             if not use_gpu:
                 raise
             # GPU offload 启动失败（CUDA 不可用 / 显存装不下全部层）：降级 CPU
+            logger.warning(
+                "llama-server GPU offload 启动失败，降级 CPU 重试: %s",
+                exc, exc_info=True,
+            )
             report_progress(progress, 0.0, f"GPU offload 启动失败，降级 CPU 重试（{exc}）")
             self.stop()
+            logger.info("llama-server CPU 重试命令: %s", subprocess.list2cmdline(cmd_cpu))
             self._launch(cmd_cpu, progress)
 
     def _launch(self, cmd: list, progress: Optional[ProgressCallback]) -> None:
@@ -209,10 +233,19 @@ class LlamaServerManager:
             stdin=subprocess.DEVNULL,
             creationflags=_CREATION_FLAGS,
         )
+        logger.info(
+            "llama-server 进程已启动: pid=%s 命令=%s",
+            self._proc.pid, subprocess.list2cmdline(cmd),
+        )
 
         deadline = time.monotonic() + 120.0
         while time.monotonic() < deadline:
             if self._proc.poll() is not None:
+                tail = self._read_log_tail(8000)
+                logger.warning(
+                    "llama-server 提前退出（退出码 %s），stderr:\n%s",
+                    self._proc.returncode, tail or "（无输出）",
+                )
                 raise RuntimeError(
                     f"llama-server 启动失败（退出码 {self._proc.returncode}）:\n"
                     + self._read_log_tail()
@@ -220,13 +253,29 @@ class LlamaServerManager:
             try:
                 r = requests.get(self.base_url + "/health", timeout=2)
                 if r.status_code == 200 and r.json().get("status") == "ok":
+                    startup_log = self._read_log_tail(8000)
+                    if startup_log.strip():
+                        logger.info(
+                            "llama-server 就绪（pid=%s port=%s），启动日志:\n%s",
+                            self._proc.pid, self._port, startup_log,
+                        )
+                    else:
+                        logger.info(
+                            "llama-server 就绪（pid=%s port=%s）",
+                            self._proc.pid, self._port,
+                        )
                     report_progress(progress, 1.0, "llama-server 就绪")
                     return
             except (requests.RequestException, ValueError):
                 pass
             time.sleep(1.0)
+        # 先读 stderr 再 stop（stop 会关闭临时日志文件，原实现读到空串）
+        tail = self._read_log_tail(8000)
+        logger.warning(
+            "llama-server /health 120 秒内未就绪，stderr:\n%s", tail or "（无输出）",
+        )
         self.stop()
-        raise TimeoutError(f"llama-server /health 120 秒内未就绪:\n{self._read_log_tail()}")
+        raise TimeoutError(f"llama-server /health 120 秒内未就绪:\n{tail[-2000:]}")
 
     def _read_log_tail(self, max_chars: int = 2000) -> str:
         if self._log_file is None:

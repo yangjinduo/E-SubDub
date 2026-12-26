@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
+import time
 from pathlib import Path
 
 from platformdirs import user_config_dir
@@ -25,6 +27,17 @@ DEFAULT_LANGUAGE = "zh-CN"
 # 全局状态文件（tasks.json）结构版本：任务列表与全局设置共用的顶层
 # 版本号；task_store 的 TASKS_SCHEMA_VERSION 与之保持一致
 APP_STATE_VERSION = 1
+
+# 全局状态文件写盘串行化与瞬时占用重试：
+# - 同进程多线程（任务队列持久化、设置保存、语言切换等）共用同一把
+#   可重入锁覆盖完整读-改-写，避免并发覆盖；
+# - 每次写入使用同目录唯一临时文件，避免并发/上次失败残留的 tmp 冲突；
+# - Windows 上 tasks.json 可能被杀软、搜索索引、同步盘或其他进程瞬时
+#   打开，os.replace 会报 WinError 5（拒绝访问）/ 32（共享冲突），短退避
+#   重试即可恢复；仍失败则保留原文件并记告警，清理临时文件。
+_APP_STATE_LOCK = threading.RLock()
+_APP_STATE_REPLACE_DELAYS: tuple[float, ...] = (0.05, 0.1, 0.2, 0.3, 0.4)
+_TRANSIENT_REPLACE_WINERRORS = (5, 32, 33)
 
 # 支持的语言：代码 → 原生名称（原生名称不翻译，始终以其语言本身显示）
 SUPPORTED_LANGUAGES: dict[str, str] = {
@@ -261,6 +274,13 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "settings.env_delete_done": "运行环境已彻底删除，可重新一键部署。",
         "settings.env_delete_nothing": "没有可删除的运行环境。",
         "settings.env_delete_failed": "删除运行环境失败：{error}",
+        "settings.persist_task_log": "保存任务日志",
+        "settings.persist_task_log_tooltip": (
+            "勾选后，每个开始运行的任务在工作夹根目录的 LOG 子夹新建一份日志"
+            "（<任务夹>/LOG/<日期-时间>.log），包含任务窗口日志、设备诊断、"
+            "回退与错误 traceback 及推理子进程输出，便于排查问题；"
+            "日志不自动清理，仅对之后开始的任务生效，默认关闭。"
+        ),
         "settings.prevent_sleep": "任务运行时禁止系统休眠",
         "settings.prevent_sleep_tooltip": (
             "勾选后，任务执行、模型下载或环境搭建期间系统不会进入休眠"
@@ -905,6 +925,15 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "settings.env_delete_done": "Runtime environment permanently deleted; run one-click deploy to rebuild.",
         "settings.env_delete_nothing": "No runtime environment to delete.",
         "settings.env_delete_failed": "Failed to delete runtime environment: {error}",
+        "settings.persist_task_log": "Save task logs",
+        "settings.persist_task_log_tooltip": (
+            "When checked, each task creates a log file under the LOG folder "
+            "in its workspace (<task folder>/LOG/<date-time>.log) containing the "
+            "task window log, device diagnostics, fallback/error tracebacks, and "
+            "inference subprocess output for troubleshooting. Logs are never "
+            "cleaned up automatically; this only applies to tasks started "
+            "afterwards. Off by default."
+        ),
         "settings.prevent_sleep": "Prevent system sleep while tasks are running",
         "settings.prevent_sleep_tooltip": (
             "When checked, the system will not go to sleep during task execution, "
@@ -1437,34 +1466,74 @@ def get_language() -> str:
 
 def _read_app_state() -> dict:
     """读取 tasks.json 全部顶层键，损坏/缺失时返回空 dict。"""
-    try:
-        path = _app_state_path()
-        if path.is_file():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-    except (OSError, ValueError) as e:
-        logger.warning("读取全局状态文件失败: %s", e)
-    return {}
+    with _APP_STATE_LOCK:
+        try:
+            path = _app_state_path()
+            if path.is_file():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except (OSError, ValueError) as e:
+            logger.warning("读取全局状态文件失败: %s", e)
+        return {}
+
+
+def _is_transient_replace_error(exc: OSError) -> bool:
+    """os.replace 失败是否属于 Windows 瞬时占用类错误。"""
+    return isinstance(exc, PermissionError) or (
+        getattr(exc, "winerror", None) in _TRANSIENT_REPLACE_WINERRORS
+    )
+
+
+def _replace_app_state(tmp: Path, path: Path) -> None:
+    """原子替换 tasks.json，对 Windows 瞬时占用做短退避重试。"""
+    attempts = len(_APP_STATE_REPLACE_DELAYS) + 1
+    for attempt in range(attempts):
+        try:
+            os.replace(tmp, path)
+            return
+        except OSError as exc:
+            if not _is_transient_replace_error(exc) or attempt + 1 >= attempts:
+                raise
+            delay = _APP_STATE_REPLACE_DELAYS[attempt]
+            logger.debug(
+                "全局状态写盘遇到临时占用，%.2fs 后重试（%d/%d）：%s",
+                delay, attempt + 1, attempts - 1, exc,
+            )
+            time.sleep(delay)
 
 
 def _write_app_state(updates: dict) -> None:
     """合并写入 tasks.json 顶层键（保留 tasks 等其它既有键；原子写）。
 
     文件缺失/损坏时以骨架 {"version", "tasks": []} 重建后合并。
+    读-改-写全程持锁串行；临时文件每次唯一命名，替换失败时清理残留；
+    写入/替换失败仅记告警不抛出（不阻塞任务流程）。
     """
-    data = _read_app_state() or {"version": APP_STATE_VERSION, "tasks": []}
-    data.update(updates)
-    try:
-        path = _app_state_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        os.replace(tmp, path)
-    except OSError as e:
-        logger.warning("全局状态保存失败: %s", e)
+    with _APP_STATE_LOCK:
+        data = _read_app_state() or {"version": APP_STATE_VERSION, "tasks": []}
+        data.update(updates)
+        tmp: Path | None = None
+        try:
+            path = _app_state_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(
+                f".{path.name}.{os.getpid()}.{threading.get_ident()}."
+                f"{time.time_ns()}.tmp"
+            )
+            tmp.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            _replace_app_state(tmp, path)
+            tmp = None
+        except OSError as e:
+            logger.warning("全局状态保存失败: %s", e)
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def get_setting(key: str, default=None):

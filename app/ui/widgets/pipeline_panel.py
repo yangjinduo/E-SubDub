@@ -127,6 +127,8 @@ class PipelinePanel(QFrame):
         # 步骤链：步骤标签带序号（与流程子夹序号对应），之间以箭头分隔
         self._steps = steps if steps is not None else PIPELINE_STEPS
         self._chips: dict[str, StepChip] = {}
+        # 日志旁路回调（任务窗口绑定：把展示的原始消息同步写入任务日志）
+        self._log_sink = None
         self._steps_row = QHBoxLayout()
         self._steps_row.setContentsMargins(0, 0, 0, 0)
         self._steps_row.setSpacing(4)
@@ -205,10 +207,23 @@ class PipelinePanel(QFrame):
         """设置总进度（0-100）。"""
         self._progress_bar.setValue(int(value))
 
-    def log(self, message: str) -> None:
-        """追加一行带时间戳的日志。"""
+    def set_log_sink(self, sink) -> None:
+        """设置日志旁路回调：``log()`` 每次追加后以原始消息调用（可 None）。"""
+        self._log_sink = sink
+
+    def log(self, message: str, notify_sink: bool = True) -> None:
+        """追加一行带时间戳的日志。
+
+        notify_sink=False 用于把已在别处写入任务日志的消息（如 runner
+        经 TaskManager 转发的日志）仅回显到界面，避免重复落盘。
+        """
         timestamp = QDateTime.currentDateTime().toString("HH:mm:ss")
         self._log_box.appendPlainText(f"[{timestamp}] {message}")
+        if notify_sink and self._log_sink is not None:
+            try:
+                self._log_sink(message)
+            except Exception:
+                pass
 
     def log_text(self) -> str:
         """当前全部日志文本（语言切换重建 UI 时保留日志）。"""

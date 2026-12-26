@@ -390,8 +390,17 @@ class PipelineRunner(QThread):
                         progress=self._stage_progress(STAGE_SEPARATE),
                     )
                 except Exception as exc:
-                    if cfg.device == "cpu":
+                    from app.pipeline.ml_client import MLLoadMemoryError
+
+                    # 内存/显存不足换 CPU 重试只会更糟；用户取消同理直接上抛
+                    if cfg.device == "cpu" or isinstance(
+                        exc, (MLLoadMemoryError, _PipelineCancelled),
+                    ):
                         raise
+                    logger.warning(
+                        "人声分离失败（device=%s），回退 CPU 重试",
+                        cfg.device, exc_info=True,
+                    )
                     self._log(tr("runner.device_fallback", stage=tr("step.separate"), error=exc))
                     separate_vocals(
                         full_audio, self._ws.ensure_stage_dir(STAGE_SEPARATE),
@@ -668,6 +677,7 @@ class PipelineRunner(QThread):
     def _run_asr(self, wav_path: str) -> list[Segment]:
         """ASR 转写（设备加载失败自动回退 CPU 重试一次）。"""
         from app.pipeline.asr import ASRModule
+        from app.pipeline.ml_client import MLLoadMemoryError
 
         cfg = self._cfg
         progress = self._stage_progress(STAGE_ASR)
@@ -678,9 +688,15 @@ class PipelineRunner(QThread):
             segments = module.transcribe(wav_path, progress=progress)
         except Exception as exc:
             module.unload()
-            # 用户取消不按设备故障处理（token 级进度回调内即触发取消检查点）
-            if device == "cpu" or isinstance(exc, _PipelineCancelled):
+            # 内存/显存不足不换 CPU 重试（只会更糟）；用户取消（token 级进度
+            # 回调内触发取消检查点）也不按设备故障处理，直接上抛
+            if device == "cpu" or isinstance(
+                exc, (MLLoadMemoryError, _PipelineCancelled),
+            ):
                 raise
+            logger.warning(
+                "ASR 转写失败（device=%s），回退 CPU 重试", device, exc_info=True,
+            )
             self._log(tr("runner.device_fallback", stage=tr("step.asr"), error=exc))
             device = "cpu"
             module.load(cfg.asr_model_dir, device=device, progress=progress)
@@ -894,6 +910,10 @@ class PipelineRunner(QThread):
                         exc, (TTSLoadMemoryError, _PipelineCancelled)
                     ):
                         raise
+                    logger.warning(
+                        "配音合成失败（device=%s），回退 CPU 重试",
+                        cfg.device, exc_info=True,
+                    )
                     self._log(tr("runner.device_fallback", stage=tr("step.tts"), error=exc))
                     engine.unload()
                     engine.load(cfg.tts_model_dir, device="cpu",
@@ -1057,6 +1077,7 @@ class PipelineRunner(QThread):
         from app.pipeline.tts import (
             STRETCH_REVIEW_HIGH,
             STRETCH_REVIEW_LOW,
+            TTSLoadMemoryError,
             TTSEngine,
         )
         from app.pipeline.voice_pick import sentence_base_name
@@ -1100,8 +1121,15 @@ class PipelineRunner(QThread):
                     progress=self._log_progress(),
                 )
             except Exception as exc:
-                if cfg.device == "cpu" or isinstance(exc, _PipelineCancelled):
+                # 内存/显存不足与用户取消不换 CPU 重试（直接上抛）
+                if cfg.device == "cpu" or isinstance(
+                    exc, (TTSLoadMemoryError, _PipelineCancelled)
+                ):
                     raise
+                logger.warning(
+                    "配音复核预加载失败（device=%s），回退 CPU 重试",
+                    cfg.device, exc_info=True,
+                )
                 self._log(tr("runner.device_fallback", stage=tr("step.tts"), error=exc))
                 engine.load(
                     cfg.tts_model_dir, device="cpu",

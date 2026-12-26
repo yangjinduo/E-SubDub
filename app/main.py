@@ -44,6 +44,9 @@ def _rotate_old_logs(log_dir: Path, current: Path) -> None:
         pass
 
 
+_startup_handler: logging.Handler | None = None
+
+
 def _init_startup_log() -> Path | None:
     """在最早阶段接入启动日志（用户配置目录的 startup日期.log）。
 
@@ -55,6 +58,7 @@ def _init_startup_log() -> Path | None:
     - 每次启动清理旧日志，磁盘上最多保留 2 份（见 _rotate_old_logs）；
     - 日志系统自身故障（目录不可写等）绝不阻塞应用启动，返回 None。
     """
+    global _startup_handler
     try:
         from platformdirs import user_config_dir
 
@@ -71,9 +75,23 @@ def _init_startup_log() -> Path | None:
         root = logging.getLogger()
         root.setLevel(logging.INFO)
         root.addHandler(handler)
+        _startup_handler = handler
+        try:
+            # 登记启动日志 FileHandler：任务相关 logger 始终不进入
+            # startup（见 app/core/task_log.py）
+            from app.core import task_log
+
+            task_log.register_startup_handler(handler)
+        except Exception:
+            pass
         return log_path
     except Exception:
         return None
+
+
+def get_startup_handler() -> logging.Handler | None:
+    """返回启动日志 FileHandler（任务日志分流用；未初始化返回 None）。"""
+    return _startup_handler
 
 
 def _sync_llama_vc_runtime() -> None:

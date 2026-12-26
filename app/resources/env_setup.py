@@ -808,6 +808,7 @@ class _EnvSetupThread(QThread):
         #     2026-10-19 两机冒烟因此失败）
         self._patch_indextts_modelscope()
         self._patch_model_download()
+        self._patch_indextts_precision()
 
         # 4-6. 依赖安装
         self._pip_install(_NO_DEPS_CORE, tr("env.step.pip_core"), no_deps=True)
@@ -1251,6 +1252,93 @@ class _EnvSetupThread(QThread):
         text = text.replace(old, new, 1)
         target.write_text(text, encoding="utf-8")
         self._dlog.info("[TTS] 已为 model_download.py 打 modelscope 可选化补丁")
+
+    def _patch_indextts_precision(self) -> None:
+        """给上游 infer_v2_5.py 打精度分档补丁（幂等）。
+
+        上游 IndexTTS2 只支持 bf16 / fp32：bf16 在 Turing（算力 7.x，如
+        GTX 1660）上不支持，fp32 又浪费显存与算力。补丁新增 use_fp16 参数，
+        按 bf16 / fp16 / fp32 三档选择 GPT 权重与 autocast 精度（s2mel 等
+        其余组件保持 fp32）。项目内 third_party 副本手工打过同一补丁，以
+        独立标记 "ESubDub 精度适配" 判定幂等（与 "ESubDub 部署适配" 区分：
+        旧部署缺精度补丁时 tts_runtime_ready 判未就绪，重新部署补齐）。
+        四处替换全部匹配才落盘（上游结构变化时整体跳过，避免打半截补丁）。
+        """
+        marker = "ESubDub 精度适配"
+        target = INDEX_REPO_DIR / "indextts" / "infer_v2_5.py"
+        if not target.is_file():
+            return  # 源码未就位（异常路径）：冒烟环节自会报出
+        text = target.read_text(encoding="utf-8")
+        if marker in text:
+            return  # 已打过补丁（含项目内带补丁的副本）
+        replacements: list[tuple[str, str]] = [
+            # 1) 构造签名新增 use_fp16 参数（默认 False，旧调用方不受影响）
+            (
+                "            use_cuda_kernel=None,use_deepspeed=False, "
+                "use_accel=False, use_torch_compile=False, use_qwen_emo=False\n"
+                "    ):\n",
+                "            use_cuda_kernel=None,use_deepspeed=False, "
+                "use_accel=False, use_torch_compile=False, use_qwen_emo=False,\n"
+                "            use_fp16=False\n"
+                "    ):\n",
+            ),
+            # 2) 设备决策完成后按实际设备/精度档推导 use_fp16 并设 autocast 精度
+            (
+                "        self.cfg = OmegaConf.load(cfg_path)\n"
+                "        self.model_dir = model_dir\n"
+                "        self.dtype = torch.bfloat16 if self.use_bf16 else None\n",
+                "        # ESubDub 精度适配：fp16 仅用于 CUDA（Turing 等不支持 bf16 的\n"
+                "        # 显卡），与 use_bf16 同时为真时以 bf16 优先，均未启用走 fp32\n"
+                "        self.use_fp16 = (\n"
+                "            bool(use_fp16) and not self.use_bf16\n"
+                "            and str(self.device).startswith(\"cuda\")\n"
+                "        )\n"
+                "        self.cfg = OmegaConf.load(cfg_path)\n"
+                "        self.model_dir = model_dir\n"
+                "        # ESubDub 精度适配：按 bf16 / fp16 / fp32 选择 GPT autocast 精度\n"
+                "        self.dtype = (\n"
+                "            torch.bfloat16 if self.use_bf16\n"
+                "            else (torch.float16 if self.use_fp16 else None)\n"
+                "        )\n",
+            ),
+            # 3) GPT 权重按档位转换：fp16 分支（7.x 显卡不支持 bf16）
+            (
+                "        self.gpt = self.gpt.to(self.device)\n"
+                "        if self.use_bf16:\n"
+                "            self.gpt.eval().bfloat16()\n"
+                "        else:\n"
+                "            self.gpt.eval()\n"
+                "        print(\">> GPT weights restored from:\", self.gpt_path)\n",
+                "        self.gpt = self.gpt.to(self.device)\n"
+                "        if self.use_bf16:\n"
+                "            self.gpt.eval().bfloat16()\n"
+                "        elif self.use_fp16:\n"
+                "            # ESubDub 精度适配：Turing 等 7.x 显卡走 fp16（不支持 bf16）\n"
+                "            self.gpt.eval().half()\n"
+                "        else:\n"
+                "            self.gpt.eval()\n"
+                "        print(\">> GPT weights restored from:\", self.gpt_path)\n",
+            ),
+            # 4) GPT2 后初始化按 bf16/fp16 标记半精度
+            (
+                "        self.gpt.post_init_gpt2_config(use_deepspeed=use_deepspeed, "
+                "kv_cache=True, half=self.use_bf16)\n",
+                "        self.gpt.post_init_gpt2_config(use_deepspeed=use_deepspeed, "
+                "kv_cache=True, half=self.use_bf16 or self.use_fp16)\n",
+            ),
+        ]
+        patched = text
+        for index, (old, new) in enumerate(replacements, 1):
+            if patched.count(old) != 1:
+                self._dlog.warning(
+                    "[TTS] infer_v2_5.py 精度适配第 %d 处未唯一匹配，"
+                    "整体跳过精度补丁（上游结构可能已调整）",
+                    index,
+                )
+                return
+            patched = patched.replace(old, new, 1)
+        target.write_text(patched, encoding="utf-8")
+        self._dlog.info("[TTS] 已为 infer_v2_5.py 打精度分档补丁（bf16/fp16/fp32）")
 
     def _download_nltk_data(self) -> None:
         """预置 g2p_en 所需 nltk 数据到 .venv-tts/nltk_data（zip 原样放置）。

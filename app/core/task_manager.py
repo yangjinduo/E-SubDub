@@ -95,6 +95,38 @@ def _config_workspace_dir(config: TaskConfig | TtsTaskConfig) -> Path:
     )
 
 
+def _task_diagnostics(item: "TaskItem", device: str) -> list[str]:
+    """任务启动时的环境 / 设备 / 配置诊断行（写入任务日志，不导入 torch）。"""
+    import dataclasses
+    import platform
+    import sys
+
+    from app.core.config import AppConfig, is_frozen
+
+    lines = [
+        f"应用: {AppConfig.APP_NAME} v{AppConfig.APP_VERSION}（frozen={is_frozen()}）",
+        f"Python: {sys.version.splitlines()[0]}",
+        f"平台: {platform.platform()}",
+        f"可执行文件: {sys.executable}",
+        f"启动参数: {sys.argv}",
+        f"数据根: {AppConfig.DATA_ROOT}",
+        f"推理设备（TaskManager.device）: {device}",
+        f"任务: id={item.id} name={item.display_name} state={item.state}",
+        f"工作夹: {item.workspace.dir}",
+        f"配置类型: {type(item.config).__name__}",
+    ]
+    try:
+        for info in dataclasses.fields(item.config):
+            value = getattr(item.config, info.name, None)
+            text = repr(value)
+            if len(text) > 300:
+                text = text[:297] + "..."
+            lines.append(f"  {info.name}: {text}")
+    except Exception:
+        lines.append(f"配置: {item.config!r}"[:400])
+    return lines
+
+
 class TaskManager(QObject):
     """任务队列编排器（主线程）。"""
 
@@ -429,19 +461,24 @@ class TaskManager(QObject):
     def shutdown(self) -> None:
         """应用退出前停止当前 runner 并同步保存队列快照（排队任务保留
         在列表中不再执行，下次启动按"已中断"恢复）。"""
-        runner = self._runner
-        self._runner = None
-        self._current = None
-        self._persist()
-        if runner is None or not runner.isRunning():
-            return
-        runner.cancel()
-        if runner.wait(10000):
-            return
-        # 仍卡在不可中断的长耗时操作（如 LLM HTTP 请求）：保留引用直到
-        # 线程退出，避免 GC 销毁运行中的 QThread 导致进程崩溃
-        self._retired.append(runner)
-        runner.finished.connect(lambda r=runner: self._finalize_retired(r))
+        from app.core import task_log
+
+        try:
+            runner = self._runner
+            self._runner = None
+            self._current = None
+            self._persist()
+            if runner is None or not runner.isRunning():
+                return
+            runner.cancel()
+            if runner.wait(10000):
+                return
+            # 仍卡在不可中断的长耗时操作（如 LLM HTTP 请求）：保留引用直到
+            # 线程退出，避免 GC 销毁运行中的 QThread 导致进程崩溃
+            self._retired.append(runner)
+            runner.finished.connect(lambda r=runner: self._finalize_retired(r))
+        finally:
+            task_log.close_all()
 
     # ------------------------------------------------------------------ 执行
 
@@ -455,6 +492,10 @@ class TaskManager(QObject):
                 return
 
     def _start(self, item: TaskItem) -> None:
+        # 启动前按当前资源/设备刷新配置：恢复/重试任务可能沿用旧快照，
+        # 且 TaskManager.device 初始为 "cpu"（主窗口探测回调才更新），
+        # 不刷新会让 runner 拿到 cpu 快照而误走 CPU 路径
+        self._refresh_config_resources(item)
         # 注入 TaskManager 持有的同一 Workspace 实例：runner 线程写入的
         # manifest 完成标记对 UI 侧立即可见（重开任务窗口可正确恢复流程状态）
         if isinstance(item.config, TtsTaskConfig):
@@ -470,7 +511,7 @@ class TaskManager(QObject):
             lambda value, it=item: self._on_progress(it, value)
         )
         runner.log_emitted.connect(
-            lambda message, it=item: self.task_log_emitted.emit(it.id, message)
+            lambda message, it=item: self._on_runner_log(it, message)
         )
         # 人工审核/复核暂停点（PipelineRunner 与 TtsRunner 均支持）
         runner.review_requested.connect(
@@ -493,8 +534,27 @@ class TaskManager(QObject):
         # 启动即处于第一个流程（媒体任务提取音频 / 文本转语音文本处理）：
         # 主窗口状态列无需等首个 step_state_changed 信号就能显示实际流程名
         item.current_stage = first_stage
+        # 任务真正开始时读取 persist_task_log 开关并固定到本次运行：开启则
+        # 在工作夹 LOG/ 下新建任务日志并写环境诊断（关闭不创建；任务模块
+        # 日志均不写启动日志）
+        from app.core import task_log
+
+        if task_log.begin_session(item.id, item.workspace.dir) is not None:
+            task_log.append_diagnostic(
+                item.id, "任务环境诊断", _task_diagnostics(item, self.device),
+            )
+            task_log.append_window_log(
+                item.id, f"任务开始: {item.display_name}（{item.id}）",
+            )
         self.task_state_changed.emit(item.id)
         runner.start()
+
+    def _on_runner_log(self, item: TaskItem, message: str) -> None:
+        """runner 进度/状态日志：先落任务日志（若激活）再转发窗口。"""
+        from app.core import task_log
+
+        task_log.append_window_log(item.id, message)
+        self.task_log_emitted.emit(item.id, message)
 
     # ------------------------------------------------------------------ runner 事件
 
@@ -512,7 +572,10 @@ class TaskManager(QObject):
         item.progress = 100
         self._release_runner(item)
         self.task_state_changed.emit(item.id)
+        # 先发完成信号：窗口同步写入“完成”日志并可能切换到批量下一任务，
+        # 再关闭旧任务的日志会话（按旧 item.id 定位，不受窗口当前绑定影响）
         self.task_finished_ok.emit(item.id, result)
+        self._finish_task_log(item.id)
         self._start_next()
 
     def _on_failed(self, item: TaskItem, message: str) -> None:
@@ -520,13 +583,21 @@ class TaskManager(QObject):
         item.last_error = message
         self._release_runner(item)
         self.task_state_changed.emit(item.id)
+        self._finish_task_log(item.id)
         self._start_next()
 
     def _on_cancelled(self, item: TaskItem) -> None:
         item.state = TaskState.CANCELLED
         self._release_runner(item)
         self.task_state_changed.emit(item.id)
+        self._finish_task_log(item.id)
         self._start_next()
+
+    @staticmethod
+    def _finish_task_log(task_id: str) -> None:
+        from app.core import task_log
+
+        task_log.finish_session(task_id)
 
     def _release_runner(self, item: TaskItem) -> None:
         """当前 runner 结束后清理引用（C++ 对象由 deleteLater 释放）。"""
