@@ -41,8 +41,14 @@ jobs:
           # access violation（启动即崩，详见 build_windows.ps1 头部注释）
           pip install nuitka==4.2.2
 
+      # vpk 必须钉到 1.3.39-g8d2844f：1.2.158~1.2.161 生成 delta 时把含中文的
+      # 路径直接交给 bundled zstd.exe，而 zstd 按系统 ANSI 代码页解析参数；
+      # windows-latest 为 en-US（CP1252），--packTitle「声幕」产生的
+      # 声幕_ExecutionStub.exe 会变成 ??_ExecutionStub.exe 找不到文件，只要
+      # 上一版与本版都含该文件，增量包必然失败（velopack#1105，PR #1113 修复）。
+      # 该修复目前仅在 pre-release 中，默认安装仍会拿到有缺陷的 1.2.161。
       - name: 安装 vpk（Velopack 打包 CLI，windows-latest 自带 .NET SDK）
-        run: dotnet tool install -g vpk
+        run: dotnet tool install -g vpk --version 1.3.39-g8d2844f
 
       - name: 校验 tag 与 APP_VERSION 一致性
         if: startsWith(github.ref, 'refs/tags/v')

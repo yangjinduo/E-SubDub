@@ -23,10 +23,19 @@
 #      0x183ea，两台不同显卡的测试机均复现；升级 Nuitka 前必须重新
 #      做安装包双击启动冒烟测试）：
 #        pip install -r build\requirements-freeze.txt nuitka==4.2.2
-#   2. .NET SDK + vpk（Velopack 打包 CLI，缺失时本脚本打印安装指引
-#      并中止）：
+#   2. .NET SDK + vpk（Velopack 打包 CLI；本地完整打包复用本机已装 vpk，
+#      脚本运行时先打印「打包方式提示」并推荐云端打包）。vpk 是 dotnet 用户级
+#      全局工具（%USERPROFILE%\.dotnet\tools），本机所有项目共用一份：若其它
+#      项目依赖旧版 vpk（如 1.2.0），不要只为本地打包执行 -g 升级，优先云端。
+#      云端 release.yml 固定安装 vpk 1.3.39-g8d2844f：1.2.158~1.2.161 生成
+#      delta 时把含非 ASCII 字符的路径直接交给 bundled zstd.exe，而 zstd 按
+#      系统 ANSI 代码页解析参数——在 en-US 等非中文 locale 上，--packTitle
+#      「声幕」产生的 声幕_ExecutionStub.exe 会变成 ??_ExecutionStub.exe
+#      找不到文件；只要上一版与本版都含该文件，增量包必然失败（velopack#1105
+#      经 PR #1113 修复，首发于 pre-release 1.3.39-g8d2844f）。中文 Windows
+#      本机（CP936）旧版 vpk 也可正常打包。全新机器安装命令：
 #        winget install Microsoft.DotNet.SDK.8
-#        dotnet tool install -g vpk
+#        dotnet tool install -g vpk --version 1.3.39-g8d2844f
 #   3. Inno Setup 6（必需——唯一安装入口 Inno 首装包及其许可协议页
 #      依赖它，缺失即中止构建）；ISCC 依次从 PATH 与标准安装位置探测：
 #        winget install -e --id JRSoftware.InnoSetup
@@ -67,6 +76,68 @@ if ($ConfigPy -notmatch 'APP_VERSION:\s*str\s*=\s*"([^"]+)"') {
 }
 $Version = $Matches[1]
 Write-Host "== E-SubDub v$Version 构建开始 ==" -ForegroundColor Cyan
+
+# ---------- 0.1 打包方式提示（本地完整打包时最先显示） ----------
+# 背景：云端 release.yml 钉定 vpk 1.3.39-g8d2844f（1.2.158~1.2.161 生成
+# delta 时会把含中文的路径交给 bundled zstd.exe，在 en-US runner 上被 ANSI
+# 代码页转成 ?? 而失败，velopack#1105 / PR #1113）。vpk 是 dotnet 用户级
+# 全局工具（%USERPROFILE%\.dotnet\tools），本机所有项目共用一份；其它项目
+# 若依赖旧版 vpk（如 1.2.0），不要只为本地打包升级全局 vpk，优先云端打包。
+$VpkPinnedVersion = '1.3.39-g8d2844f'
+
+# vpk 定位（与阶段 6.1 共用）：dotnet 全局工具默认位置优先，兜底 PATH
+function Find-VpkExe {
+    $GlobalVpk = Join-Path $env:USERPROFILE '.dotnet\tools\vpk.exe'
+    if (Test-Path -LiteralPath $GlobalVpk -PathType Leaf) { return $GlobalVpk }
+    $VpkCmd = Get-Command vpk -ErrorAction SilentlyContinue
+    if ($VpkCmd) { return $VpkCmd.Source }
+    return $null
+}
+
+# 读取 vpk 版本号（--help 头部即 "Velopack CLI <ver>"；--skip-updates 跳过联网自检）
+function Get-VpkVersion {
+    param([string]$Exe)
+    if (-not $Exe) { return $null }
+    $PrevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $Out = (& $Exe --skip-updates --help 2>&1 | Out-String)
+        if ($Out -match 'Velopack CLI\s+([0-9][^\s,]*)') { return $Matches[1] }
+    } catch {
+    } finally {
+        $ErrorActionPreference = $PrevEap
+    }
+    return $null
+}
+
+# 仅本地完整打包（未指定 -SkipInstaller 且非 GitHub Actions）时提示：
+# 推荐云端打包，并写明本机将使用的 vpk 版本 / 缺 vpk 时需安装的钉定版本，
+# 防止时间久了忘记全局 vpk 与其他项目共用，为本地测试打包误升级全局 vpk。
+if (-not $SkipInstaller -and -not $env:GITHUB_ACTIONS) {
+    $NoticeVpkExe = Find-VpkExe
+    $NoticeVpkVer = if ($NoticeVpkExe) { Get-VpkVersion -Exe $NoticeVpkExe } else { $null }
+    Write-Host ''
+    Write-Host '==================== 打包方式提示（请先阅读） ====================' -ForegroundColor Yellow
+    Write-Host '【推荐】云端打包：推版本 tag 后由 GitHub Actions 自动构建并发布，不改动本机环境：' -ForegroundColor Yellow
+    Write-Host "    git tag v$Version" -ForegroundColor Yellow
+    Write-Host "    git push origin v$Version" -ForegroundColor Yellow
+    Write-Host "云端 runner 固定安装 vpk $VpkPinnedVersion（本项目钉定版本，含非 ASCII 路径增量修复）。" -ForegroundColor Yellow
+    Write-Host ''
+    Write-Host '你正在执行【本地完整打包】：第 6 步 vpk pack 将复用本机已安装的 vpk（脚本不会自动安装）：' -ForegroundColor Yellow
+    if ($NoticeVpkExe) {
+        $NoticeVpkVerText = if ($NoticeVpkVer) { $NoticeVpkVer } else { '版本未知' }
+        Write-Host "    当前检测到：$NoticeVpkExe（$NoticeVpkVerText）" -ForegroundColor Yellow
+    } else {
+        Write-Host '    当前未检测到 vpk' -ForegroundColor Yellow
+    }
+    Write-Host "    仅当本机找不到 vpk 时，第 6 步才会中止并提示安装 vpk $VpkPinnedVersion：" -ForegroundColor Yellow
+    Write-Host "      dotnet tool install -g vpk --version $VpkPinnedVersion" -ForegroundColor Yellow
+    Write-Host '注意：vpk 是 dotnet 用户级全局工具（%USERPROFILE%\.dotnet\tools），本机所有项目共用一份。' -ForegroundColor Red
+    Write-Host "      执行上面的 -g 安装/升级会覆盖全局 vpk；若其它项目依赖旧版 vpk（如 1.2.0），不要只为本地打包升级！" -ForegroundColor Red
+    Write-Host '      中文 Windows 本机用旧版 vpk 也能正常打包，仅为本地测试打包请保留现状，优先云端打包。' -ForegroundColor Yellow
+    Write-Host '==================================================================' -ForegroundColor Yellow
+    Write-Host ''
+}
 
 # ---------- 0.5 随包 VC++ 运行库校验（唯一 DLL 来源：build\vcredist\x64） ----------
 # Windows 部分用户机器的系统 MSVCP140.dll 较旧（如 14.34），新版
@@ -366,19 +437,31 @@ Write-Host "== onedir 发行目录就绪：$AppDist ==" -ForegroundColor Green
 if ($SkipInstaller) {
     Write-Host "== 已按 -SkipInstaller 跳过 vpk pack 与 Inno 首装包（仅产裸 onedir）==" -ForegroundColor Yellow
 } else {
-    # ---- 6.1 vpk 定位：优先 dotnet 全局工具默认位置（dotnet tool
-    #      install -g vpk 的产物），兜底 PATH；均缺失时中止并给指引 ----
-    $VpkExe = Join-Path $env:USERPROFILE '.dotnet\tools\vpk.exe'
-    if (-not (Test-Path -LiteralPath $VpkExe)) {
-        $VpkCmd = Get-Command vpk -ErrorAction SilentlyContinue
-        if ($VpkCmd) { $VpkExe = $VpkCmd.Source } else { $VpkExe = $null }
-    }
+    # ---- 6.1 vpk 定位与版本显示：优先 dotnet 用户级全局工具默认位置
+    #      （dotnet tool install -g vpk 的产物），兜底 PATH；均缺失时中止
+    #      并给指引（优先建议改用云端打包，避免为本地打包安装/升级全局 vpk）----
+    $VpkExe = Find-VpkExe
     if (-not $VpkExe) {
         throw @"
-未找到 vpk（Velopack 打包 CLI）。请先安装 .NET SDK 与 vpk（一次性）：
+未找到 vpk（Velopack 打包 CLI）。
+
+【推荐】改用云端打包，无需在本机安装 vpk——推版本 tag 后由 GitHub Actions
+完成构建与发布（云端 runner 固定安装 vpk $VpkPinnedVersion）：
+  git tag v$Version
+  git push origin v$Version
+
+如确需本地完整打包，再安装 vpk。注意：dotnet tool install -g 装到
+%USERPROFILE%\.dotnet\tools，为本机当前用户全局共享（不是本项目 / venv 私有），
+若其它项目依赖旧版 vpk（如 1.2.0），安装 $VpkPinnedVersion 会把它覆盖：
   winget install Microsoft.DotNet.SDK.8
-  dotnet tool install -g vpk
+  dotnet tool install -g vpk --version $VpkPinnedVersion
 "@
+    }
+    $VpkVersion = Get-VpkVersion -Exe $VpkExe
+    $VpkVersionText = if ($VpkVersion) { $VpkVersion } else { '版本未知' }
+    Write-Host "== 使用本机 vpk $VpkVersionText：$VpkExe ==" -ForegroundColor Cyan
+    if ($VpkVersion -and $VpkVersion -ne $VpkPinnedVersion) {
+        Write-Host "   提示：本机 vpk 与钉定版本 $VpkPinnedVersion 不同；中文 Windows 本机可正常打包，非中文 locale 的 Windows 建议云端打包或使用钉定版本" -ForegroundColor Yellow
     }
 
     # ---- 6.2 vpk pack：产出更新 feed（releases.win.json + 全量 nupkg +
@@ -401,6 +484,12 @@ if ($SkipInstaller) {
         # 更新重建快捷方式时产生两套命名
         '--packTitle', '声幕',
         '--channel', 'win',
+        # 应用全链路均为 x64（Nuitka 编译产物 / 便携 CPython / 随包 VC++
+        # 运行库，Inno 首装包也限定 x64compatible）。不指定 --runtime 时
+        # vpk 按 x86 兜底选择 Update.exe / Setup.exe / 启动桩（日志出现
+        # WRN "No architecture specified with --runtime, defaulting to x86"），
+        # 显式声明后 Velopack 运行时与启动桩均取 x64 版本
+        '--runtime', 'win-x64',
         # 不产 Portable.zip：便携包无许可协议页，与"唯一安装入口"冲突
         '--noPortable',
         '--outputDir', $UpdateFeedDir,

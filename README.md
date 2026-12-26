@@ -140,11 +140,11 @@ py -3.13 -m venv venv
 pip install -r build\requirements-freeze.txt nuitka==4.2.2
 ```
 
-2. .NET SDK + vpk（[Velopack](https://velopack.io/) 打包 CLI，缺失时构建脚本打印安装指引并中止；增量更新包与 GitHub Releases 自动更新依赖它）：
+2. .NET SDK + vpk（[Velopack](https://velopack.io/) 打包 CLI，增量更新包与 GitHub Releases 自动更新依赖它）。推荐直接走**云端打包**（推 tag 由 GitHub Actions 在 runner 上安装钉定版本 `vpk 1.3.39-g8d2844f`，不影响本机）；本地完整打包复用本机已安装的 vpk（中文 Windows 下旧版 1.2.0 也可用），脚本启动时会先打印「打包方式提示」写明检测到的 vpk 版本并建议云端打包。vpk 是 dotnet 用户级全局工具（`%USERPROFILE%\.dotnet\tools`，本机所有项目共用一份），若其它项目依赖旧版 vpk，**不要**为本地打包执行 `-g` 升级（会覆盖全局 vpk 影响其它项目）。全新机器如需安装（`1.3.39-g8d2844f` 含非 ASCII 路径增量修复：1.2.158~1.2.161 在英文 locale 的 Windows 上会把 `--packTitle`「声幕」产生的 `声幕_ExecutionStub.exe` 交给 bundled zstd.exe 并因 ANSI 代码页变成 `??`，velopack#1105 / PR #1113）：
 
 ```bash
 winget install Microsoft.DotNet.SDK.8
-dotnet tool install -g vpk
+dotnet tool install -g vpk --version 1.3.39-g8d2844f
 ```
 
 3. （可选）Inno Setup 6——缺失时跳过 Inno 首装包步骤（更新 feed 保留 vpk 原生 Setup.exe）；ISCC 从 PATH 与标准安装位置自动探测：
